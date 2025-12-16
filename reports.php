@@ -741,7 +741,7 @@ if ($DEBUG) {
     </div>
   </div>
   <!-- Other modals, JS, and footer as before... -->
-  <!-- Report Details Modal (required by openReportModal) -->
+  <!-- Report Details Modal (download button removed from footer as requested) -->
   <div class="modal fade" id="reportDetailsModal" tabindex="-1">
     <div class="modal-dialog modal-lg">
       <div class="modal-content">
@@ -753,7 +753,7 @@ if ($DEBUG) {
           <div class="py-4 text-center text-muted">Loading report details...</div>
         </div>
         <div class="modal-footer">
-          <a id="reportDownloadBtn" class="btn btn-primary d-none" href="#" target="_blank">Download</a>
+          <!-- Download button removed per request -->
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button>
         </div>
       </div>
@@ -776,12 +776,10 @@ if ($DEBUG) {
       const modalEl = document.getElementById('reportDetailsModal');
       const titleEl = document.getElementById('reportDetailsTitle');
       const bodyEl = document.getElementById('reportDetailsBody');
-      const downloadBtn = document.getElementById('reportDownloadBtn');
       if (!modalEl || !bodyEl || !titleEl) return;
 
       titleEl.textContent = 'Loading...';
       bodyEl.innerHTML = '<div class="py-4 text-center text-muted">Loading report details...</div>';
-      if (downloadBtn) { downloadBtn.classList.add('d-none'); downloadBtn.href = '#'; }
 
       const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
       modal.show();
@@ -810,19 +808,8 @@ if ($DEBUG) {
         const desc = r.report_data && r.report_data.description ? r.report_data.description : '';
         if (desc) rows.push(`<hr><div><h6>Description</h6><p class="small text-muted">${escapeHtml(desc).replace(/\n/g,'<br>')}</p></div>`);
 
-        if (json.file_exists && json.download_url) {
-          // Enable footer download button only (we intentionally do not add an extra download button in the body)
-          if (downloadBtn) {
-            downloadBtn.href = json.download_url;
-            downloadBtn.classList.remove('d-none');
-            downloadBtn.setAttribute('target', '_blank');
-            // add download attribute to hint browsers to download rather than navigate
-            try { downloadBtn.setAttribute('download', ''); } catch(e) { /* ignore */ }
-          }
-        } else {
-          rows.push(`<div class="alert alert-info mt-3 mb-0">Report file not yet generated or missing. Status: ${escapeHtml(r.status || '-')}</div>`);
-          if (downloadBtn) { downloadBtn.classList.add('d-none'); downloadBtn.href = '#'; }
-        }
+        // Note: Download button removed from modal footer intentionally per request.
+        // Downloads remain available in the reports table rows and cards.
 
         bodyEl.innerHTML = rows.join('');
       } catch (err) {

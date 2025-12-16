@@ -28,6 +28,25 @@ if ($janitors_result) {
     }
 }
 
+/**
+ * ADDED: fetch global distinct types & locations for the centralized filter UI
+ * (kept small and safe - used for admin filter dropdowns)
+ */
+$available_types_global = [];
+$available_locations_global = [];
+try {
+    $tres = $conn->query("SELECT DISTINCT COALESCE(NULLIF(TRIM(type), ''), 'Unknown') AS type_label FROM bins ORDER BY type_label ASC");
+    if ($tres) {
+        while ($row = $tres->fetch_assoc()) $available_types_global[] = $row['type_label'];
+    }
+    $lres = $conn->query("SELECT DISTINCT COALESCE(NULLIF(TRIM(location), ''), 'Unknown') AS location_label FROM bins ORDER BY location_label ASC");
+    if ($lres) {
+        while ($row = $lres->fetch_assoc()) $available_locations_global[] = $row['location_label'];
+    }
+} catch (Exception $e) {
+    // ignore - non-critical
+}
+
 // ==================================================
 // ✅ UPDATED POST HANDLERS
 // ==================================================
@@ -391,31 +410,100 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action'])) {
     if ($_GET['action'] === 'load_bins') {
         $filter = $_GET['filter'] ?? 'all';
 
-        // Update join to use janitors table
+        // --- ADDED: support additional dynamic filters from centralized UI ---
+        $janitor_id = isset($_GET['janitor_id']) ? intval($_GET['janitor_id']) : null;
+        $typeFilter = trim($_GET['type'] ?? '');
+        $locationFilter = trim($_GET['location'] ?? '');
+        $from_date = trim($_GET['from_date'] ?? '');
+        $to_date = trim($_GET['to_date'] ?? '');
+        $search = trim($_GET['search'] ?? '');
+        $limit = min(500, max(1, intval($_GET['limit'] ?? 500)));
+        $offset = max(0, intval($_GET['offset'] ?? 0));
+
+        // Build base query with join to janitors
+        $whereParts = [];
+        $whereParts[] = "1=1"; // placeholder
+
+        // Apply status filter (existing)
+        if ($filter !== 'all') {
+            $filterVal = $conn->real_escape_string($filter);
+            $whereParts[] = "bins.status = '{$filterVal}'";
+        }
+
+        // If janitor_id provided (admin centralized filter), limit to that janitor
+        if ($janitor_id && $janitor_id > 0) {
+            $whereParts[] = "bins.assigned_to = " . intval($janitor_id);
+        }
+
+        // type & location filters
+        if ($typeFilter !== '') {
+            $whereParts[] = "bins.type = '" . $conn->real_escape_string($typeFilter) . "'";
+        }
+        if ($locationFilter !== '') {
+            $whereParts[] = "bins.location = '" . $conn->real_escape_string($locationFilter) . "'";
+        }
+
+        // search across bin_code, location, type
+        if ($search !== '') {
+            $s = $conn->real_escape_string($search);
+            $whereParts[] = "(bins.bin_code LIKE '%{$s}%' OR bins.location LIKE '%{$s}%' OR bins.type LIKE '%{$s}%')";
+        }
+
+        // date range filters - check last_emptied, updated_at, created_at as fallback
+        $validFrom = null; $validTo = null;
+        if ($from_date !== '') {
+            $d = DateTime::createFromFormat('Y-m-d', $from_date);
+            if ($d) $validFrom = $d->format('Y-m-d') . ' 00:00:00';
+        }
+        if ($to_date !== '') {
+            $d = DateTime::createFromFormat('Y-m-d', $to_date);
+            if ($d) $validTo = $d->format('Y-m-d') . ' 23:59:59';
+        }
+        if ($validFrom && $validTo) {
+            $vf = $conn->real_escape_string($validFrom);
+            $vt = $conn->real_escape_string($validTo);
+            $whereParts[] = "(
+                (bins.last_emptied IS NOT NULL AND bins.last_emptied BETWEEN '{$vf}' AND '{$vt}')
+                OR (bins.updated_at IS NOT NULL AND bins.updated_at BETWEEN '{$vf}' AND '{$vt}')
+                OR (bins.created_at IS NOT NULL AND bins.created_at BETWEEN '{$vf}' AND '{$vt}')
+            )";
+        } else if ($validFrom) {
+            $vf = $conn->real_escape_string($validFrom);
+            $whereParts[] = "(
+                (bins.last_emptied IS NOT NULL AND bins.last_emptied >= '{$vf}')
+                OR (bins.updated_at IS NOT NULL AND bins.updated_at >= '{$vf}')
+                OR (bins.created_at IS NOT NULL AND bins.created_at >= '{$vf}')
+            )";
+        } else if ($validTo) {
+            $vt = $conn->real_escape_string($validTo);
+            $whereParts[] = "(
+                (bins.last_emptied IS NOT NULL AND bins.last_emptied <= '{$vt}')
+                OR (bins.updated_at IS NOT NULL AND bins.updated_at <= '{$vt}')
+                OR (bins.created_at IS NOT NULL AND bins.created_at <= '{$vt}')
+            )";
+        }
+
+        $where = 'WHERE ' . implode(' AND ', $whereParts);
+
+        // ORDER: put FULL bins (or capacity >=100) first, then by capacity desc, then newest
         $bins_query = "SELECT bins.*, CONCAT(j.first_name, ' ', j.last_name) AS janitor_name 
                        FROM bins 
-                       LEFT JOIN janitors j ON bins.assigned_to = j.janitor_id";
-        if ($filter !== 'all') {
-            $bins_query .= " WHERE bins.status = ?";
-        }
-        // ORDER: put FULL bins (or capacity >=100) first, then by capacity desc, then newest
-        $bins_query .= " ORDER BY 
-            CASE 
-                WHEN (bins.status = 'full' OR (bins.capacity IS NOT NULL AND bins.capacity >= 100)) THEN 0
-                ELSE 1
-            END,
-            bins.capacity DESC,
-            bins.created_at DESC";
+                       LEFT JOIN janitors j ON bins.assigned_to = j.janitor_id
+                       {$where}
+                       ORDER BY 
+                        CASE 
+                            WHEN (bins.status = 'full' OR (bins.capacity IS NOT NULL AND bins.capacity >= 100)) THEN 0
+                            ELSE 1
+                        END,
+                        bins.capacity DESC,
+                        bins.created_at DESC
+                       LIMIT {$limit} OFFSET {$offset}";
 
         $stmt = $conn->prepare($bins_query);
         if (!$stmt) {
             header('Content-Type: application/json');
             echo json_encode(['success' => false, 'error' => $conn->error]);
             exit;
-        }
-        // fixed: added missing parentheses around the if condition
-        if ($filter !== 'all') {
-            $stmt->bind_param('s', $filter);
         }
         $stmt->execute();
         $result = $stmt->get_result();
@@ -425,8 +513,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action'])) {
             $bins[] = $row;
         }
 
+        // Also calculate counts (respecting janitor filter if provided)
+        $countsWhere = [];
+        if ($janitor_id && $janitor_id > 0) {
+            $countsWhere[] = "assigned_to = " . intval($janitor_id);
+        }
+        $countsWhereStr = empty($countsWhere) ? "" : ("WHERE " . implode(' AND ', $countsWhere));
+        $r = $conn->query("SELECT COUNT(*) AS c FROM bins " . $countsWhereStr);
+        $totalCount = 0;
+        if ($r && $row = $r->fetch_assoc()) $totalCount = intval($row['c'] ?? 0);
+
+        $r = $conn->query("SELECT COUNT(*) AS c FROM bins " . ($countsWhereStr ? ($countsWhereStr . " AND ") : " WHERE ") . " (status = 'full' OR (capacity IS NOT NULL AND capacity >= 100))");
+        $fullCount = 0;
+        if ($r && $row = $r->fetch_assoc()) $fullCount = intval($row['c'] ?? 0);
+
         header('Content-Type: application/json');
-        echo json_encode(['success' => true, 'bins' => $bins]);
+        echo json_encode(['success' => true, 'bins' => $bins, 'assignedBins' => $totalCount, 'fullBins' => $fullCount]);
         exit;
     }
 
@@ -859,6 +961,61 @@ if ($bins_result) {
             </div>
           </div>
 
+          <!-- ADDED: Centralized filter panel for admin (janitor, type, location, time range) -->
+          <div class="card mb-3 p-3">
+            <div class="filter-panel d-flex flex-wrap gap-2 align-items-end">
+              <div style="min-width:220px;">
+                <label class="form-label mb-1 small">Janitor</label>
+                <select id="janitorSelect" class="form-select">
+                  <option value="">All janitors</option>
+                  <?php foreach ($janitors as $j): ?>
+                    <option value="<?php echo intval($j['janitor_id']); ?>"><?php echo htmlspecialchars($j['full_name']); ?></option>
+                  <?php endforeach; ?>
+                </select>
+              </div>
+
+              <div style="min-width:180px;">
+                <label class="form-label mb-1 small">Bin Type</label>
+                <select id="typeFilterSelect" class="form-select">
+                  <option value="">All types</option>
+                  <?php foreach ($available_types_global as $t): ?>
+                    <option value="<?php echo htmlspecialchars($t); ?>"><?php echo htmlspecialchars($t); ?></option>
+                  <?php endforeach; ?>
+                </select>
+              </div>
+
+              <div style="min-width:180px;">
+                <label class="form-label mb-1 small">Location</label>
+                <select id="locationFilterSelect" class="form-select">
+                  <option value="">All locations</option>
+                  <?php foreach ($available_locations_global as $l): ?>
+                    <option value="<?php echo htmlspecialchars($l); ?>"><?php echo htmlspecialchars($l); ?></option>
+                  <?php endforeach; ?>
+                </select>
+              </div>
+
+              <div>
+                <label class="form-label mb-1 small">From</label>
+                <input type="date" id="fromDate" class="form-control">
+              </div>
+
+              <div>
+                <label class="form-label mb-1 small">To</label>
+                <input type="date" id="toDate" class="form-control">
+              </div>
+
+              <div>
+                <button class="btn btn-primary" id="applyFiltersBtn">Apply</button>
+                <button class="btn btn-outline-secondary" id="resetFiltersBtn">Reset</button>
+              </div>
+
+              <div style="margin-left:auto;">
+                <label class="form-label mb-1 small">Results</label>
+                <div><small id="binsCountInfo"><?php echo intval(count($bins)); ?> bins</small></div>
+              </div>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-body p-0">
               <div class="table-responsive" style="overflow: visible !important;">
@@ -923,7 +1080,7 @@ if ($bins_result) {
                   <select class="form-select" id="binStatus" required>
                     <option value="">Select status</option>
                     <option value="empty">Empty</option>  
-                    <option value="empty">Half Full</option>
+                    <option value="half_full">Half Full</option>
                     <option value="full">Full</option>
                     <option value="needs_attention">Needs Attention</option>
                   </select>
@@ -1195,10 +1352,22 @@ if ($bins_result) {
       <script>
         document.addEventListener('DOMContentLoaded', function() {
             function refreshBinsTable(filter = 'all') {
+                // Build params for centralized filters
+                const params = {
+                    action: 'load_bins',
+                    filter: filter,
+                    janitor_id: document.getElementById('janitorSelect') ? document.getElementById('janitorSelect').value : '',
+                    type: document.getElementById('typeFilterSelect') ? document.getElementById('typeFilterSelect').value : '',
+                    location: document.getElementById('locationFilterSelect') ? document.getElementById('locationFilterSelect').value : '',
+                    from_date: document.getElementById('fromDate') ? document.getElementById('fromDate').value : '',
+                    to_date: document.getElementById('toDate') ? document.getElementById('toDate').value : '',
+                    search: document.getElementById('searchBinsInput') ? document.getElementById('searchBinsInput').value.trim() : ''
+                };
+
                 $.ajax({
                     url: 'bins.php',
                     method: 'GET',
-                    data: { action: 'load_bins', filter: filter },
+                    data: params,
                     dataType: 'json',
                     success: function(response) {
                         if (!response || !response.success) return;
@@ -1207,6 +1376,7 @@ if ($bins_result) {
 
                         if (!response.bins || response.bins.length === 0) {
                             tbody.html('<tr><td colspan="7" class="text-center py-4 text-muted">No bins found</td></tr>');
+                            $('#binsCountInfo').text((response.assignedBins ?? 0) + ' bins');
                             return;
                         }
 
@@ -1244,6 +1414,9 @@ if ($bins_result) {
                           var _tbody = document.getElementById('allBinsTableBody');
                           if (_tbody) _tbody.dataset.origHtml = _tbody.innerHTML;
                         } catch(e) { /* noop */ }
+
+                        // Update results count
+                        $('#binsCountInfo').text((response.assignedBins ?? 0) + ' bins');
                     },
                     error: function(xhr, status, err) {
                         console.error('Failed to load bins', err);
@@ -1481,6 +1654,7 @@ if ($bins_result) {
               binsTbody.innerHTML = binsTbody.dataset.origHtml || binsTbody.innerHTML;
               return;
             }
+            // For large datasets, prefer server side search via Apply button; here we do a quick client-side filter for small sets
             let visible = 0;
             binsTbody.querySelectorAll('tr').forEach(row => {
               const text = row.textContent.toLowerCase();
@@ -1497,7 +1671,7 @@ if ($bins_result) {
           });
         }
 
-            // Filter functionality
+            // Filter functionality (existing status dropdown)
             document.querySelectorAll('#filterBinsDropdown + .dropdown-menu .dropdown-item').forEach(item => {
                 item.addEventListener('click', function(e) {
                     e.preventDefault();
@@ -1513,10 +1687,26 @@ if ($bins_result) {
                 });
             });
 
+            // Centralized filter panel apply/reset wiring
+            document.getElementById('applyFiltersBtn').addEventListener('click', function(e) {
+                e.preventDefault();
+                refreshBinsTable(); // reads centralized filter inputs
+            });
+            document.getElementById('resetFiltersBtn').addEventListener('click', function(e) {
+                e.preventDefault();
+                document.getElementById('janitorSelect').value = '';
+                document.getElementById('typeFilterSelect').value = '';
+                document.getElementById('locationFilterSelect').value = '';
+                document.getElementById('fromDate').value = '';
+                document.getElementById('toDate').value = '';
+                document.getElementById('searchBinsInput').value = '';
+                refreshBinsTable();
+            });
+
             // Initial load
 refreshBinsTable();
 
-// AUTO-REFRESH EVERY 1 SECOND (REAL-TIME BIN STATUS)
+// AUTO-REFRESH EVERY 5 SECONDS (REAL-TIME BIN STATUS)
 setInterval(function () {
     refreshBinsTable();
 }, 5000); // 5s delay

@@ -111,13 +111,6 @@ CREATE TABLE IF NOT EXISTS reports (
 ALTER TABLE reports
 ADD COLUMN description TEXT AFTER report_name;
 
-ALTER TABLE reports
-MODIFY COLUMN  status ENUM('generating', 'completed', 'failed') NOT NULL DEFAULT 'generating';
-
-ALTER TABLE reports 
-MODIFY COLUMN format ENUM('pdf','excel', 'csv') NOT NULL DEFAULT 'excel';
-
-
 CREATE TABLE IF NOT EXISTS activity_logs (
     log_id INT AUTO_INCREMENT PRIMARY KEY,
     admin_id INT NULL,
@@ -227,10 +220,10 @@ ALTER TABLE admins ADD COLUMN IF NOT EXISTS auth_token VARCHAR(255) NULL UNIQUE;
 -- Add token columns to janitors table  
 ALTER TABLE janitors ADD COLUMN IF NOT EXISTS auth_token VARCHAR(255) NULL UNIQUE;
 
-SELECT * FROM janitors;
+SELECT * FROM bins;
 
 UPDATE janitors
-SET phone = '639686738820'
+SET phone = '09057277096'
 WHERE janitor_id = 1;
 
 DELIMITER //

@@ -13,14 +13,14 @@ endobj
 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
 endobj
 5 0 obj
-<< /Length 461 >>
+<< /Length 1805 >>
 stream
 BT
 /F1 12 Tf
 50 750 Td
 (Report ID: 1) Tj
 0 -14 Td
-(Report Name: Report for the maintainance) Tj
+(Report Name: Janitor Performance Report) Tj
 0 -14 Td
 (Report Type: performance) Tj
 0 -14 Td
@@ -30,17 +30,47 @@ BT
 0 -14 Td
 (Date To: 2025-12-31) Tj
 0 -14 Td
-(Generated at: 2025-12-10 23:41:34) Tj
+(Generated at: 2025-12-16 23:53:34) Tj
 0 -14 Td
 () Tj
 0 -14 Td
 (Description:) Tj
 0 -14 Td
-(Steven - hardworking janitor) Tj
+(Janitor Name: Juan Dela Cruz) Tj
 0 -14 Td
-(              - Plus five ka sakin) Tj
+(Assigned Area: Campus CR, Canteen, Near BSU Gate) Tj
 0 -14 Td
-(               - MWA MWA) Tj
+(Report Period: December 1–15, 2025) Tj
+0 -14 Td
+() Tj
+0 -14 Td
+(This report summarizes the performance of the assigned janitor based on bin management activities) Tj
+0 -14 Td
+(and system notifications. During the selected period, the janitor was responsible for a total of 7) Tj
+0 -14 Td
+(assigned bins across multiple locations. Out of all recorded notifications, 85% were addressed) Tj
+0 -14 Td
+(within the expected response time, indicating good compliance with task assignments.) Tj
+0 -14 Td
+() Tj
+0 -14 Td
+(The janitor successfully completed 18 bin collection tasks, including general and recyclable waste) Tj
+0 -14 Td
+(bins. Most of the bins were serviced before reaching critical capacity, reducing the number of) Tj
+0 -14 Td
+(overflow incidents. Only 2 alerts reached a “critical/full” status before action was taken,) Tj
+0 -14 Td
+(which were promptly resolved on the same day.) Tj
+0 -14 Td
+() Tj
+0 -14 Td
+(Based on the data gathered, the janitor demonstrates good efficiency and reliability in handling) Tj
+0 -14 Td
+(assigned tasks. Performance can be further improved by prioritizing bins in high-traffic areas such) Tj
+0 -14 Td
+(as the canteen during peak hours. Overall, the janitor’s performance meets the system’s) Tj
+0 -14 Td
+(operational standards and contributes positively to effective waste management within the campus.) Tj
 ET
 endstream
 endobj
@@ -55,5 +85,5 @@ xref
 trailer
 << /Size 6 /Root 1 0 R >>
 startxref
-832
+2177
 %%EOF
