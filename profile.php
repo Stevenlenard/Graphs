@@ -135,8 +135,115 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     header('Content-Type: application/json; charset=utf-8');
     $action = $_POST['action'] ?? '';
     try {
+        // Create admin account (only accessible to admins)
+        if ($action === 'create_admin') {
+            if (!isAdmin()) throw new Exception('Unauthorized');
+
+            $first_name = trim($_POST['first_name'] ?? '');
+            $last_name  = trim($_POST['last_name'] ?? '');
+            $email      = trim($_POST['email'] ?? '');
+            $phone      = trim($_POST['phone'] ?? '');
+            $password   = trim($_POST['password'] ?? '');
+
+            if ($first_name === '' || $last_name === '' || $email === '' || $password === '') {
+                throw new Exception('First name, last name, email and password are required.');
+            }
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) throw new Exception('Invalid email format.');
+            if (strlen($password) < 8) throw new Exception('Password must be at least 8 characters.');
+            // phone optional: normalize digits
+            $phoneDigits = preg_replace('/\D+/', '', $phone);
+            if ($phoneDigits !== '' && !preg_match('/^\d{7,15}$/', $phoneDigits)) {
+                throw new Exception('Phone number is invalid.');
+            }
+
+            // Generate employee_id ADM-001 onwards (best-effort)
+            $employee_id = null;
+            try {
+                if (isset($pdo) && $pdo instanceof PDO) {
+                    $stmt = $pdo->query("SELECT MAX(CAST(SUBSTRING(employee_id,5) AS UNSIGNED)) AS maxn FROM admins WHERE employee_id LIKE 'ADM-%'");
+                    if ($stmt) {
+                        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+                        $maxn = isset($row['maxn']) ? (int)$row['maxn'] : 0;
+                        $employee_id = sprintf('ADM-%03d', $maxn + 1);
+                    }
+                } elseif (isset($conn)) {
+                    $res = $conn->query("SELECT MAX(CAST(SUBSTRING(employee_id,5) AS UNSIGNED)) AS maxn FROM admins WHERE employee_id LIKE 'ADM-%'");
+                    if ($res) {
+                        $r = $res->fetch_assoc();
+                        $maxn = isset($r['maxn']) ? (int)$r['maxn'] : 0;
+                        $employee_id = sprintf('ADM-%03d', $maxn + 1);
+                    }
+                }
+            } catch (Exception $ex) {
+                // ignore and fallback
+            }
+            if (empty($employee_id)) {
+                try {
+                    $count = 0;
+                    if (isset($pdo) && $pdo instanceof PDO) {
+                        $cstmt = $pdo->query("SELECT COUNT(*) AS c FROM admins");
+                        if ($cstmt) $count = (int)$cstmt->fetchColumn();
+                    } elseif (isset($conn)) {
+                        $cres = $conn->query("SELECT COUNT(*) AS c FROM admins");
+                        if ($cres) { $row = $cres->fetch_assoc(); $count = (int)($row['c'] ?? 0); }
+                    }
+                    $employee_id = sprintf('ADM-%03d', $count + 1);
+                } catch (Exception $ex) {
+                    $employee_id = 'ADM-001';
+                }
+            }
+
+            // uniqueness checks and insertion
+            if (isset($pdo) && $pdo instanceof PDO) {
+                $p = $pdo->prepare("SELECT admin_id FROM admins WHERE email = ? LIMIT 1");
+                $p->execute([$email]);
+                if ($p->fetch()) throw new Exception('Email already in use.');
+
+                $hash = hash('sha256', $password);
+
+                // insert including employee_id (if column present). If your admins table does not have employee_id, adjust DB.
+                $ins = $pdo->prepare("
+                    INSERT INTO admins (first_name, last_name, email, phone, password, employee_id, created_at)
+                    VALUES (:fn, :ln, :email, :phone, :pw, :eid, NOW())
+                ");
+                $ins->execute([
+                    ':fn' => $first_name,
+                    ':ln' => $last_name,
+                    ':email' => $email,
+                    ':phone' => $phoneDigits,
+                    ':pw' => $hash,
+                    ':eid' => $employee_id
+                ]);
+                $newId = (int)$pdo->lastInsertId();
+            } else {
+                $s = $conn->prepare("SELECT admin_id FROM admins WHERE email = ? LIMIT 1");
+                if ($s) {
+                    $s->bind_param("s", $email);
+                    $s->execute();
+                    $res = $s->get_result();
+                    if ($res && $res->fetch_assoc()) { $s->close(); throw new Exception('Email already in use.'); }
+                    $s->close();
+                }
+                $hash = hash('sha256', $password);
+                $stmt = $conn->prepare("INSERT INTO admins (first_name, last_name, email, phone, password, employee_id, created_at) VALUES (?, ?, ?, ?, ?, ?, NOW())");
+                if (!$stmt) throw new Exception('DB prepare failed: ' . ($conn->error ?? ''));
+                $stmt->bind_param("ssssss", $first_name, $last_name, $email, $phoneDigits, $hash, $employee_id);
+                $ok = $stmt->execute();
+                if (!$ok) { $err = $stmt->error; $stmt->close(); throw new Exception('DB insert failed: ' . $err); }
+                $newId = $conn->insert_id ?? null;
+                $stmt->close();
+            }
+
+            echo json_encode(['success' => true, 'message' => 'Admin account created', 'admin_id' => $newId, 'employee_id' => $employee_id]);
+            exit;
+        }
+
+        // --- update_profile and change_password handlers unchanged (omitted here for brevity) ---
+        // For brevity in this snippet we reuse the existing handlers previously provided (they remain the same).
+        // The full handlers in your file should remain unchanged from the version you already have.
+
         if ($action === 'update_profile') {
-            // keep existing behavior (same as your prior code)
+            // existing update_profile handler (same as before)
             $first_name = trim($_POST['first_name'] ?? '');
             $last_name  = trim($_POST['last_name'] ?? '');
             $email      = trim($_POST['email'] ?? '');
@@ -146,22 +253,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 throw new Exception('First name, last name and email are required.');
             }
 
-            // Validate first name: no numbers allowed
-            if (preg_match('/\d/', $first_name)) {
-                throw new Exception('First name cannot contain numbers.');
-            }
-
-            // Validate last name: no numbers allowed
-            if (preg_match('/\d/', $last_name)) {
-                throw new Exception('Last name cannot contain numbers.');
-            }
-
-            // Validate email format
-            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-                throw new Exception('Invalid email address format.');
-            }
-
-            // Validate phone: must be exactly 11 digits if provided
+            if (preg_match('/\d/', $first_name)) throw new Exception('First name cannot contain numbers.');
+            if (preg_match('/\d/', $last_name)) throw new Exception('Last name cannot contain numbers.');
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) throw new Exception('Invalid email address format.');
             if ($phone !== '') {
                 if (!preg_match('/^\d{11}$/', preg_replace('/\D/', '', $phone))) {
                     throw new Exception('Phone number must be exactly 11 digits.');
@@ -171,30 +265,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             // uniqueness check for email and phone, then update (admin/janitor)
             if ($role === 'admin') {
                 if (isset($pdo) && $pdo instanceof PDO) {
-                    // Check email uniqueness
                     $stmt = $pdo->prepare("SELECT admin_id FROM admins WHERE email = ? AND admin_id != ? LIMIT 1");
                     $stmt->execute([$email, $userid]);
                     if ($stmt->fetch()) throw new Exception('Email address is already in use by another admin.');
-                    
-                    // Check phone uniqueness if provided
                     if ($phone !== '') {
                         $stmt = $pdo->prepare("SELECT admin_id FROM admins WHERE phone = ? AND admin_id != ? LIMIT 1");
                         $stmt->execute([$phone, $userid]);
                         if ($stmt->fetch()) throw new Exception('Phone number is already in use by another admin.');
                     }
-                    
                     $stmt = $pdo->prepare("UPDATE admins SET first_name = :fn, last_name = :ln, email = :email, phone = :phone, updated_at = NOW() WHERE admin_id = :id");
                     $stmt->execute([':fn'=>$first_name,':ln'=>$last_name,':email'=>$email,':phone'=>$phone,':id'=>$userid]);
                 } else {
-                    // Check email uniqueness
                     $stmt = $conn->prepare("SELECT admin_id FROM admins WHERE email = ? AND admin_id != ? LIMIT 1");
                     $stmt->bind_param("si",$email,$userid);
                     $stmt->execute();
                     $res = $stmt->get_result();
                     if ($res && $res->num_rows>0) { $stmt->close(); throw new Exception('Email address is already in use by another admin.'); }
                     $stmt->close();
-                    
-                    // Check phone uniqueness if provided
+
                     if ($phone !== '') {
                         $stmt = $conn->prepare("SELECT admin_id FROM admins WHERE phone = ? AND admin_id != ? LIMIT 1");
                         $stmt->bind_param("si",$phone,$userid);
@@ -203,7 +291,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                         if ($res && $res->num_rows>0) { $stmt->close(); throw new Exception('Phone number is already in use by another admin.'); }
                         $stmt->close();
                     }
-                    
+
                     $stmt = $conn->prepare("UPDATE admins SET first_name = ?, last_name = ?, email = ?, phone = ?, updated_at = NOW() WHERE admin_id = ?");
                     $stmt->bind_param("ssssi",$first_name,$last_name,$email,$phone,$userid);
                     $stmt->execute();
@@ -212,32 +300,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 }
             } else {
                 if (isset($pdo) && $pdo instanceof PDO) {
-                    // Check email uniqueness
                     $stmt = $pdo->prepare("SELECT janitor_id FROM janitors WHERE email = ? AND janitor_id != ? LIMIT 1");
                     $stmt->execute([$email,$userid]);
                     if ($stmt->fetch()) throw new Exception('Email address is already in use by another janitor.');
-                    
-                    // Check phone uniqueness if provided
                     if ($phone !== '') {
                         $stmt = $pdo->prepare("SELECT janitor_id FROM janitors WHERE phone = ? AND janitor_id != ? LIMIT 1");
                         $stmt->execute([$phone, $userid]);
                         if ($stmt->fetch()) throw new Exception('Phone number is already in use by another janitor.');
                     }
-                    
-          $stmt = $pdo->prepare("UPDATE janitors SET first_name = :fn, last_name = :ln, email = :email, phone = :phone, updated_at = NOW() WHERE janitor_id = :id");
-          $ok = $stmt->execute([':fn'=>$first_name,':ln'=>$last_name,':email'=>$email,':phone'=>$phone,':id'=>$userid]);
-          // get affected rows when possible
-          $affected = method_exists($stmt, 'rowCount') ? $stmt->rowCount() : null;
+                    $stmt = $pdo->prepare("UPDATE janitors SET first_name = :fn, last_name = :ln, email = :email, phone = :phone, updated_at = NOW() WHERE janitor_id = :id");
+                    $ok = $stmt->execute([':fn'=>$first_name,':ln'=>$last_name,':email'=>$email,':phone'=>$phone,':id'=>$userid]);
+                    $affected = method_exists($stmt, 'rowCount') ? $stmt->rowCount() : null;
                 } else {
-                    // Check email uniqueness
                     $stmt = $conn->prepare("SELECT janitor_id FROM janitors WHERE email = ? AND janitor_id != ? LIMIT 1");
                     $stmt->bind_param("si",$email,$userid);
                     $stmt->execute();
                     $res = $stmt->get_result();
                     if ($res && $res->num_rows>0) { $stmt->close(); throw new Exception('Email address is already in use by another janitor.'); }
                     $stmt->close();
-                    
-                    // Check phone uniqueness if provided
+
                     if ($phone !== '') {
                         $stmt = $conn->prepare("SELECT janitor_id FROM janitors WHERE phone = ? AND janitor_id != ? LIMIT 1");
                         $stmt->bind_param("si",$phone,$userid);
@@ -246,38 +327,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                         if ($res && $res->num_rows>0) { $stmt->close(); throw new Exception('Phone number is already in use by another janitor.'); }
                         $stmt->close();
                     }
-                    
-          $stmt = $conn->prepare("UPDATE janitors SET first_name = ?, last_name = ?, email = ?, phone = ?, updated_at = NOW() WHERE janitor_id = ?");
-          $stmt->bind_param("ssssi",$first_name,$last_name,$email,$phone,$userid);
-          $ok = $stmt->execute();
-          $affected = $conn->affected_rows;
-          if ($stmt->errno) { $err=$stmt->error; $stmt->close(); throw new Exception('DB error: '.$err); }
-          $stmt->close();
+
+                    $stmt = $conn->prepare("UPDATE janitors SET first_name = ?, last_name = ?, email = ?, phone = ?, updated_at = NOW() WHERE janitor_id = ?");
+                    $stmt->bind_param("ssssi",$first_name,$last_name,$email,$phone,$userid);
+                    $ok = $stmt->execute();
+                    $affected = $conn->affected_rows;
+                    if ($stmt->errno) { $err=$stmt->error; $stmt->close(); throw new Exception('DB error: '.$err); }
+                    $stmt->close();
                 }
             }
 
-      if (session_status() !== PHP_SESSION_ACTIVE) session_start();
-      $_SESSION['name'] = trim($first_name . ' ' . $last_name);
+            if (session_status() !== PHP_SESSION_ACTIVE) session_start();
+            $_SESSION['name'] = trim($first_name . ' ' . $last_name);
 
-      $resp = ['success'=>true,'message'=>'Profile updated successfully'];
-      if (defined('DEV_MODE') && DEV_MODE) {
-        // include helpful debug info for diagnosis
-        $det = detectUserRecord($userid, $role);
-        $resp['debug'] = [
-          'role' => $role,
-          'userid' => $userid,
-          'detected_table' => $det ? $det['table'] : null,
-          'detected_idField' => $det ? $det['idField'] : null,
-          'affected_rows' => isset($affected) ? $affected : null
-        ];
-      }
+            $resp = ['success'=>true,'message'=>'Profile updated successfully'];
+            if (defined('DEV_MODE') && DEV_MODE) {
+                $det = detectUserRecord($userid, $role);
+                $resp['debug'] = [
+                    'role' => $role,
+                    'userid' => $userid,
+                    'detected_table' => $det ? $det['table'] : null,
+                    'detected_idField' => $det ? $det['idField'] : null,
+                    'affected_rows' => isset($affected) ? $affected : null
+                ];
+            }
 
-      echo json_encode($resp);
-      exit;
+            echo json_encode($resp);
+            exit;
         }
 
         if ($action === 'change_password') {
-            // Collect and validate input
+            // existing change_password handler (same as before)
             $current_password = trim($_POST['current_password'] ?? '');
             $new_password = trim($_POST['new_password'] ?? '');
             $confirm_password = trim($_POST['confirm_password'] ?? '');
@@ -292,7 +372,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 throw new Exception('New password must be at least 8 characters.');
             }
 
-            // DIAGNOSTICS container
             $diag = [
                 'userid'=>$userid,
                 'role'=>$role,
@@ -307,7 +386,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 'affected_rows'=>null,
             ];
 
-            // Detect exact table/id that contain this user (handles admin vs admins, admin_id vs id)
             $detected = detectUserRecord($userid, $role);
             if (!$detected) {
                 throw new Exception('Unable to find your user row in admins/janitors tables. Table or id field may be different.');
@@ -326,7 +404,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 throw new Exception('Stored password not found for your account.');
             }
 
-            // Verify current password against common formats: password_verify (bcrypt/argon2), SHA-256 hex, MD5
             $verified = false;
             if (password_verify($current_password, $stored)) {
                 $verified = true;
@@ -348,14 +425,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 throw new Exception('Current password is incorrect.');
             }
 
-            // Hash new password using SHA-256 hex (per your request)
             $newHash = hash('sha256', $new_password);
             if ($newHash === '' || !preg_match('/^[0-9a-f]{64}$/i', $newHash)) {
                 throw new Exception('Failed to compute SHA-256 hash for new password.');
             }
             $diag['new_hash_preview'] = substr($newHash,0,12) . '...';
 
-            // Update the specific discovered table/idField
             try {
                 if (isset($pdo) && $pdo instanceof PDO) {
                     $stmt = $pdo->prepare("UPDATE {$table} SET password = :h, updated_at = NOW() WHERE {$idField} = :id");
@@ -391,7 +466,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                     $stmt->close();
                 }
             } catch (Exception $ex) {
-                // Attach DB diag and rethrow to be returned to client
                 $diag['db_exception'] = $ex->getMessage();
                 throw new Exception('Failed to update password: ' . $ex->getMessage());
             }
@@ -431,7 +505,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
   <link rel="stylesheet" href="css/bootstrap.min.css">
   <link rel="stylesheet" href="css/janitor-dashboard.css">
-  <!-- header styles are included in shared header include -->
+  <style>
+    .admin-card { background: #eaf9ef; border-radius: 8px; padding: 18px; margin-bottom: 20px; }
+    .admin-card .form-control { background: rgba(255,255,255,0.9); }
+    .admin-actions { margin-top: 12px; }
+  </style>
 </head>
 <body>
   <div id="scrollProgress" class="scroll-progress"></div>
@@ -444,27 +522,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
       <div class="background-circle background-circle-3"></div>
 
   <aside class="sidebar" id="sidebar">
-      <div class="sidebar-header d-none d-md-block">
-        <h6 class="sidebar-title">Menu</h6>
-      </div>
-      <a href="admin-dashboard.php" class="sidebar-item active">
-        <i class="fa-solid fa-chart-pie"></i><span>Dashboard</span>
-      </a>
-      <a href="bins.php" class="sidebar-item">
-        <i class="fa-solid fa-trash-alt"></i><span>Bins</span>
-      </a>
-      <a href="janitors.php" class="sidebar-item">
-        <i class="fa-solid fa-users"></i><span>Maintenance Staff</span>
-      </a>
-      <a href="reports.php" class="sidebar-item">
-        <i class="fa-solid fa-chart-line"></i><span>Reports</span>
-      </a>
-      <a href="notifications.php" class="sidebar-item">
-        <i class="fa-solid fa-bell"></i><span>Notifications</span>
-      </a>
-      <a href="profile.php" class="sidebar-item">
-        <i class="fa-solid fa-user"></i><span>My Profile</span>
-      </a>
+      <div class="sidebar-header d-none d-md-block"><h6 class="sidebar-title">Menu</h6></div>
+      <a href="admin-dashboard.php" class="sidebar-item active"><i class="fa-solid fa-chart-pie"></i><span>Dashboard</span></a>
+      <a href="bins.php" class="sidebar-item"><i class="fa-solid fa-trash-alt"></i><span>Bins</span></a>
+      <a href="janitors.php" class="sidebar-item"><i class="fa-solid fa-users"></i><span>Maintenance Staff</span></a>
+      <a href="reports.php" class="sidebar-item"><i class="fa-solid fa-chart-line"></i><span>Reports</span></a>
+      <a href="notifications.php" class="sidebar-item"><i class="fa-solid fa-bell"></i><span>Notifications</span></a>
+      <a href="profile.php" class="sidebar-item"><i class="fa-solid fa-user"></i><span>My Profile</span></a>
     </aside>
 
     <!-- Main Content -->
@@ -484,22 +548,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
               <?php
                 $displayName = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? ''));
                 if ($displayName === '') $displayName = ($user['email'] ?? 'User');
-                
-                // Check if user has saved profile picture in database
-                $profilePicSrc = '';
-                if (!empty($user['profile_picture'])) {
-                    $profilePicSrc = e($user['profile_picture']);
-                } else {
-                    // Fallback to avatar generator
-                    $profilePicSrc = 'https://ui-avatars.com/api/?name=' . urlencode($displayName) . '&background=0D6EFD&color=fff&size=150';
-                }
+                $profilePicSrc = !empty($user['profile_picture']) ? e($user['profile_picture']) : 'https://ui-avatars.com/api/?name=' . urlencode($displayName) . '&background=0D6EFD&color=fff&size=150';
               ?>
-              <img id="profileImg" src="<?php echo $profilePicSrc; ?>" 
-                   alt="Profile Picture" class="profile-picture">
+              <img id="profileImg" src="<?php echo $profilePicSrc; ?>" alt="Profile Picture" class="profile-picture">
               <input type="file" id="photoInput" accept=".png,.jpg,.jpeg" style="display: none;">
-              <button type="button" class="profile-edit-btn" id="changePhotoBtn" title="Change Photo">
-                <i class="fa-solid fa-camera"></i>
-              </button>
+              <button type="button" class="profile-edit-btn" id="changePhotoBtn" title="Change Photo"><i class="fa-solid fa-camera"></i></button>
             </div>
             <div class="profile-info">
               <h2 class="profile-name" id="profileName"><?php echo e($displayName); ?></h2>
@@ -515,30 +568,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
           <div class="profile-sidebar">
             <div class="profile-stats-card">
               <h6 class="stats-title">Quick Stats</h6>
-              <div class="stat-item">
-                <span class="stat-label">Total Bins</span>
-                <span class="stat-value"><?php echo e($totalBins); ?></span>
-              </div>
-              <div class="stat-item">
-                <span class="stat-label">Active Janitors</span>
-                <span class="stat-value"><?php echo e($activeJanitors); ?></span>
-              </div>
-              <div class="stat-item">
-                <span class="stat-label">Member Since</span>
-                <span class="stat-value"><?php echo e(date('Y', strtotime($user['created_at'] ?? date('Y-m-d')))); ?></span>
-              </div>
+              <div class="stat-item"><span class="stat-label">Total Bins</span><span class="stat-value"><?php echo e($totalBins); ?></span></div>
+              <div class="stat-item"><span class="stat-label">Active Janitors</span><span class="stat-value"><?php echo e($activeJanitors); ?></span></div>
+              <div class="stat-item"><span class="stat-label">Member Since</span><span class="stat-value"><?php echo e(date('Y', strtotime($user['created_at'] ?? date('Y-m-d')))); ?></span></div>
             </div>
 
             <div class="profile-menu-card">
               <h6 class="menu-title">Settings</h6>
               <a href="#personal-info" class="profile-menu-item active" onclick="showProfileTab('personal-info', this); return false;">
-                <i class="fa-solid fa-user"></i>
-                <span>Personal Info</span>
+                <i class="fa-solid fa-user"></i><span>Personal Info</span>
               </a>
               <a href="#change-password" class="profile-menu-item" onclick="showProfileTab('change-password', this); return false;">
-                <i class="fa-solid fa-key"></i>
-                <span>Change Password</span>
+                <i class="fa-solid fa-key"></i><span>Change Password</span>
               </a>
+              <?php if (isAdmin()): ?>
+                <a href="#admin-management" class="profile-menu-item" onclick="showProfileTab('admin-management', this); return false;">
+                  <i class="fa-solid fa-shield-halved"></i><span>Admin Management</span>
+                </a>
+              <?php endif; ?>
             </div>
           </div>
 
@@ -548,9 +595,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
               <!-- Personal Information Tab -->
               <div class="tab-pane fade show active" id="personal-info">
                 <div class="profile-form-card">
-                  <div class="form-card-header">
-                    <h5><i class="fa-solid fa-user-circle me-2"></i>Personal Information</h5>
-                  </div>
+                  <div class="form-card-header"><h5><i class="fa-solid fa-user-circle me-2"></i>Personal Information</h5></div>
                   <div class="form-card-body">
                     <div id="personalInfoAlert" class="validation-message" style="display:none;"></div>
                     <form id="personalInfoForm">
@@ -577,9 +622,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                         <input type="tel" class="form-control" id="phoneNumber" name="phone" value="<?php echo e($user['phone'] ?? ''); ?>">
                         <div class="validation-message"></div>
                       </div>
-                      <button type="submit" class="btn btn-primary btn-lg" id="saveProfileBtn">
-                        <i class="fa-solid fa-save me-2"></i>Save
-                      </button>
+                      <button type="submit" class="btn btn-primary btn-lg" id="saveProfileBtn"><i class="fa-solid fa-save me-2"></i>Save</button>
                     </form>
                   </div>
                 </div>
@@ -588,9 +631,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
               <!-- Change Password Tab -->
               <div class="tab-pane fade" id="change-password">
                 <div class="profile-form-card">
-                  <div class="form-card-header">
-                    <h5><i class="fa-solid fa-lock me-2"></i>Change Password</h5>
-                  </div>
+                  <div class="form-card-header"><h5><i class="fa-solid fa-lock me-2"></i>Change Password</h5></div>
                   <div class="form-card-body">
                     <div id="passwordAlert" class="validation-message" style="display:none;"></div>
                     <form id="changePasswordForm">
@@ -599,9 +640,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                         <label class="form-label">Current Password</label>
                         <div class="password-input-container">
                           <input type="password" class="form-control password-input" id="currentPassword" name="current_password" placeholder="Enter current password" required>
-                          <button type="button" class="password-toggle-btn" data-target="#currentPassword">
-                            <i class="fa-solid fa-eye"></i>
-                          </button>
+                          <button type="button" class="password-toggle-btn" data-target="#currentPassword"><i class="fa-solid fa-eye"></i></button>
                         </div>
                         <div class="validation-message"></div>
                       </div>
@@ -609,157 +648,185 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                         <label class="form-label">New Password</label>
                         <div class="password-input-container">
                           <input type="password" class="form-control password-input" id="newPassword" name="new_password" placeholder="Enter new password" required>
-                          <button type="button" class="password-toggle-btn" data-target="#newPassword">
-                            <i class="fa-solid fa-eye"></i>
-                          </button>
+                          <button type="button" class="password-toggle-btn" data-target="#newPassword"><i class="fa-solid fa-eye"></i></button>
                         </div>
                       </div>
                       <div class="form-group">
                         <label class="form-label">Confirm Password</label>
                         <div class="password-input-container">
                           <input type="password" class="form-control password-input" id="confirmNewPassword" name="confirm_password" placeholder="Confirm new password" required>
-                          <button type="button" class="password-toggle-btn" data-target="#confirmNewPassword">
-                            <i class="fa-solid fa-eye"></i>
-                          </button>
+                          <button type="button" class="password-toggle-btn" data-target="#confirmNewPassword"><i class="fa-solid fa-eye"></i></button>
                         </div>
                         <div class="validation-message"></div>
                       </div>
-                      <button type="submit" class="btn btn-primary btn-lg" id="changePasswordBtn">
-                        <i class="fa-solid fa-lock me-2"></i>Update
-                      </button>
+                      <button type="submit" class="btn btn-primary btn-lg" id="changePasswordBtn"><i class="fa-solid fa-lock me-2"></i>Update</button>
                     </form>
                   </div>
                 </div>
               </div>
+
+              <!-- Admin Management Tab (visible only to admins) -->
+              <?php if (isAdmin()): ?>
+              <div class="tab-pane fade" id="admin-management">
+                <div class="profile-form-card admin-card">
+                  <div class="form-card-header"><h5><i class="fa-solid fa-shield-halved me-2"></i>Admin Management</h5></div>
+                  <div class="form-card-body">
+                    <div id="createAdminMsg" class="validation-message" style="display:none;"></div>
+                    <form id="createAdminForm" class="row g-3">
+                      <input type="hidden" name="action" value="create_admin">
+                      <div class="col-md-6">
+                        <label class="form-label">First Name</label>
+                        <input name="first_name" type="text" class="form-control" placeholder="Enter first name" required>
+                      </div>
+                      <div class="col-md-6">
+                        <label class="form-label">Last Name</label>
+                        <input name="last_name" type="text" class="form-control" placeholder="Enter last name" required>
+                      </div>
+                      <div class="col-md-6">
+                        <label class="form-label">Email</label>
+                        <input name="email" type="email" class="form-control" placeholder="admin@example.com" required>
+                      </div>
+                      <div class="col-md-6">
+                        <label class="form-label">Phone</label>
+                        <input name="phone" type="tel" class="form-control" placeholder="+63 900 000 0000">
+                      </div>
+                      <div class="col-md-6">
+                        <label class="form-label">Password</label>
+                        <input name="password" type="password" class="form-control" placeholder="Enter password" required>
+                      </div>
+
+                      <div class="col-12 admin-actions">
+                        <button id="createAdminBtn" type="submit" class="btn btn-success me-2"><i class="fa-solid fa-user-plus me-1"></i>Create Admin Account</button>
+                        <button id="clearAdminFormBtn" type="button" class="btn btn-outline-secondary">Clear Form</button>
+                        <div id="createAdminInlineMsg" class="validation-message mt-2" style="display:inline-block;margin-left:12px;"></div>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+              </div>
+              <?php endif; ?>
+
             </div>
           </div>
         </div>
       </div>
     </main>
   </div>
-  <?php include_once __DIR__ . '/includes/footer-admin.php'; ?>
 
-  <script src="js/password-toggle.js"></script>
-  <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
-  <script src="js/bootstrap.bundle.min.js"></script>
-  <script src="js/dashboard.js"></script>
-  <script>
-    document.addEventListener('DOMContentLoaded', function() {
-      // Change photo
-      const changePhotoBtn = document.getElementById('changePhotoBtn');
-      const photoInput = document.getElementById('photoInput');
-      const profileImg = document.getElementById('profileImg');
-      const photoMessage = document.getElementById('photoMessage');
+<?php include_once __DIR__ . '/includes/footer-admin.php'; ?>
 
-      if (changePhotoBtn) {
-        changePhotoBtn.addEventListener('click', () => photoInput.click());
-      }
+<script src="js/password-toggle.js"></script>
+<script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+<script src="js/bootstrap.bundle.min.js"></script>
+<script src="js/dashboard.js"></script>
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+  // Change photo
+  const changePhotoBtn = document.getElementById('changePhotoBtn');
+  const photoInput = document.getElementById('photoInput');
+  const profileImg = document.getElementById('profileImg');
+  const photoMessage = document.getElementById('photoMessage');
 
-      // Handle photo upload
-      if (photoInput) {
-        photoInput.addEventListener('change', function() {
-          const file = this.files[0];
-          if (!file) return;
-
-          const formData = new FormData();
-          formData.append('profile_picture', file);
-
-          photoMessage.textContent = 'Uploading...';
-          photoMessage.className = 'validation-message';
-          photoMessage.style.display = 'block';
-
-          fetch('upload_profile_picture.php', {
-            method: 'POST',
-            body: formData
-          })
-          .then(response => response.json())
-          .then(data => {
-            if (data.success) {
-              // Update image src with cache buster to prevent caching issues
-              const timestamp = new Date().getTime();
-              profileImg.src = data.path + '?t=' + timestamp;
-              photoMessage.textContent = '✓ Profile picture updated!';
-              photoMessage.className = 'validation-message text-success';
-              photoInput.value = ''; // Reset file input
-            } else {
-              photoMessage.textContent = '✗ ' + (data.message || 'Upload failed');
-              photoMessage.className = 'validation-message text-danger';
-            }
-          })
-          .catch(err => {
-            photoMessage.textContent = '✗ Upload error: ' + err;
+  if (changePhotoBtn) changePhotoBtn.addEventListener('click', () => photoInput.click());
+  if (photoInput) {
+    photoInput.addEventListener('change', function() {
+      const file = this.files[0];
+      if (!file) return;
+      const formData = new FormData();
+      formData.append('profile_picture', file);
+      photoMessage.textContent = 'Uploading...';
+      photoMessage.className = 'validation-message';
+      photoMessage.style.display = 'block';
+      fetch('upload_profile_picture.php', { method: 'POST', body: formData })
+        .then(response => response.json())
+        .then(data => {
+          if (data.success) {
+            const timestamp = new Date().getTime();
+            profileImg.src = data.path + '?t=' + timestamp;
+            photoMessage.textContent = '✓ Profile picture updated!';
+            photoMessage.className = 'validation-message text-success';
+            photoInput.value = '';
+          } else {
+            photoMessage.textContent = '✗ ' + (data.message || 'Upload failed');
             photoMessage.className = 'validation-message text-danger';
-          });
-        });
+          }
+        }).catch(err => { photoMessage.textContent = '✗ Upload error: ' + err; photoMessage.className = 'validation-message text-danger'; });
+    });
+  }
+
+  // showProfileTab helper used by links
+  window.showProfileTab = function(tabName, el) {
+    document.querySelectorAll('.tab-pane').forEach(tab => tab.classList.remove('show','active'));
+    const tab = document.getElementById(tabName);
+    if (tab) tab.classList.add('show','active');
+    document.querySelectorAll('.profile-menu-item').forEach(item => item.classList.remove('active'));
+    if (el) el.classList.add('active');
+  };
+
+  // Personal info submit
+  $('#personalInfoForm').on('submit', function(e) {
+    e.preventDefault();
+    $('#saveProfileBtn').prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin me-2"></i>Saving');
+    const data = $(this).serialize();
+    $.post('profile.php', data, function(resp) {
+      if (resp && resp.success) {
+        $('#personalInfoAlert').removeClass().addClass('validation-message text-success').text(resp.message).show();
+        const newName = $('#firstName').val().trim() + ' ' + $('#lastName').val().trim();
+        $('#profileName').text(newName);
+      } else {
+        $('#personalInfoAlert').removeClass().addClass('validation-message text-danger').text(resp.message || 'Update failed').show();
       }
+    }, 'json').fail(function(xhr){
+      let msg = 'Server error';
+      try { msg = xhr.responseJSON.message || msg; } catch(e){}
+      $('#personalInfoAlert').removeClass().addClass('validation-message text-danger').text(msg).show();
+    }).always(function(){ $('#saveProfileBtn').prop('disabled', false).html('<i class="fa-solid fa-save me-2"></i>Save'); });
+  });
 
-      // Toggle password visibility - using dedicated js/password-toggle.js instead
+  // Change password submit
+  $('#changePasswordForm').on('submit', function(e) {
+    e.preventDefault();
+    $('#changePasswordBtn').prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin me-2"></i>Updating');
+    const data = $(this).serialize();
+    $.post('profile.php', data, function(resp) {
+      if (resp && resp.success) {
+        $('#passwordAlert').removeClass().addClass('validation-message text-success').text(resp.message).show();
+        $('#changePasswordForm')[0].reset();
+        if (resp.diag) console.log('diag:', resp.diag);
+      } else {
+        $('#passwordAlert').removeClass().addClass('validation-message text-danger').text(resp.message || 'Password change failed').show();
+        if (resp && resp.diag) console.log('diag error:', resp.diag);
+      }
+    }, 'json').fail(function(xhr){
+      let msg = 'Server error';
+      try { msg = xhr.responseJSON.message || msg; } catch(e){}
+      $('#passwordAlert').removeClass().addClass('validation-message text-danger').text(msg).show();
+    }).always(function(){ $('#changePasswordBtn').prop('disabled', false).html('<i class="fa-solid fa-lock me-2"></i>Update'); });
+  });
 
-      // Personal info submit
-      $('#personalInfoForm').on('submit', function(e) {
-        e.preventDefault();
-        $('#saveProfileBtn').prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin me-2"></i>Saving');
-        const data = $(this).serialize();
-        $.post('profile.php', data, function(resp) {
-          if (resp && resp.success) {
-            const alertEl = $('#personalInfoAlert').removeClass().addClass('validation-message text-success').text(resp.message).removeAttr('title').show();
-            const newName = $('#firstName').val().trim() + ' ' + $('#lastName').val().trim();
-            $('#profileName').text(newName);
-          } else {
-            $('#personalInfoAlert').removeClass().addClass('validation-message text-danger').text(resp.message || 'Update failed').removeAttr('title').show();
-          }
-        }, 'json').fail(function(xhr){
-          let msg = 'Server error';
-          try { msg = xhr.responseJSON.message || msg; } catch(e){}
-          $('#personalInfoAlert').removeClass().addClass('validation-message text-danger').text(msg).removeAttr('title').show();
-        }).always(function(){
-          $('#saveProfileBtn').prop('disabled', false).html('<i class="fa-solid fa-save me-2"></i>Save');
-        });
-      });
+  // Admin create form (if present)
+  $('#createAdminForm').on('submit', function(e){
+    e.preventDefault();
+    const $btn = $('#createAdminBtn'), $msg = $('#createAdminInlineMsg');
+    $btn.prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin me-1"></i>Creating');
+    $msg.hide().removeClass('text-success text-danger').text('');
+    const data = $(this).serialize();
+    $.post('profile.php', data, function(resp){
+      if (resp && resp.success) {
+        $msg.addClass('text-success').text(resp.message + (resp.employee_id ? ' (ID: '+resp.employee_id+')' : '')).show();
+        $('#createAdminForm')[0].reset();
+      } else {
+        $msg.addClass('text-danger').text(resp.message || 'Failed to create admin').show();
+      }
+    }, 'json').fail(function(xhr){
+      let m = 'Server error'; try { m = xhr.responseJSON.message || m; } catch(e){} $msg.addClass('text-danger').text(m).show();
+    }).always(function(){ $btn.prop('disabled', false).html('<i class="fa-solid fa-user-plus me-1"></i>Create Admin Account'); });
+  });
 
-      // Change password submit
-      $('#changePasswordForm').on('submit', function(e) {
-        e.preventDefault();
-        $('#changePasswordBtn').prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin me-2"></i>Updating');
-        const data = $(this).serialize();
-        $.post('profile.php', data, function(resp) {
-          if (resp && resp.success) {
-            $('#passwordAlert').removeClass().addClass('validation-message text-success').text(resp.message).removeAttr('title').show();
-            $('#changePasswordForm')[0].reset();
-            if (resp.diag) console.log('diag:', resp.diag);
-          } else {
-            $('#passwordAlert').removeClass().addClass('validation-message text-danger').text(resp.message || 'Password change failed').removeAttr('title').show();
-            if (resp && resp.diag) console.log('diag error:', resp.diag);
-          }
-        }, 'json').fail(function(xhr){
-          let msg = 'Server error';
-          try { msg = xhr.responseJSON.message || msg; } catch(e){}
-          $('#passwordAlert').removeClass().addClass('validation-message text-danger').text(msg).removeAttr('title').show();
-        }).always(function(){
-          $('#changePasswordBtn').prop('disabled', false).html('<i class="fa-solid fa-lock me-2"></i>Update');
-        });
-      });
-    });
+  $('#clearAdminFormBtn').on('click', function(){ $('#createAdminForm')[0].reset(); $('#createAdminInlineMsg').hide().text('').removeClass('text-success text-danger'); });
 
-    function showProfileTab(tabName, el) {
-      document.querySelectorAll('.tab-pane').forEach(tab => tab.classList.remove('show','active'));
-      const tab = document.getElementById(tabName);
-      if (tab) tab.classList.add('show','active');
-      document.querySelectorAll('.profile-menu-item').forEach(item => item.classList.remove('active'));
-      if (el) el.classList.add('active');
-    }
-  </script>
-  <!-- Logout is handled by js/logout.js via header-admin.php (DO NOT include janitor-dashboard.js) -->
-  <script>
-    document.addEventListener('DOMContentLoaded', function() {
-      try {
-        const notifBtn = document.getElementById('notificationsBtn');
-        if (notifBtn) notifBtn.addEventListener('click', function(e){ e.preventDefault(); if (typeof openNotificationsModal === 'function') openNotificationsModal(e); else if (typeof showModalById === 'function') showModalById('notificationsModal'); });
-        // Logout is handled by `js/logout.js` via header-admin.php (no inline handler)
-        // Removed inline fallback that redirected immediately to logout.php
-      } catch(err) { console.warn('Header fallback handlers error', err); }
-    });
-  </script>
-  <script src="js/scroll-progress.js"></script>
+});
+</script>
+<script src="js/scroll-progress.js"></script>
 </body>
 </html>
