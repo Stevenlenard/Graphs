@@ -20,41 +20,56 @@ function e($s) {
 }
 
 /**
- * Ensure the database has an is_archived column on notifications.
- * If $tryCreate is true this will attempt to add the column.
- * Returns true if the column exists (or was created), false otherwise.
+ * Helper: check if column/table exists (PDO or mysqli)
  */
-function ensure_archive_column_exists($tryCreate = false, $pdo = null, $conn = null): bool {
+function column_exists_in_table($table, $column) {
+    global $pdo, $conn;
     try {
-        if ($pdo && $pdo instanceof PDO) {
-            $r = $pdo->query("SHOW COLUMNS FROM notifications LIKE 'is_archived'");
-            if ($r && $r->rowCount() > 0) return true;
-            if ($tryCreate) {
-                $pdo->exec("ALTER TABLE notifications ADD COLUMN is_archived TINYINT(1) NOT NULL DEFAULT 0 AFTER is_read");
-                $r2 = $pdo->query("SHOW COLUMNS FROM notifications LIKE 'is_archived'");
-                return ($r2 && $r2->rowCount() > 0);
-            }
-            return false;
-        } elseif ($conn) {
-            $r = $conn->query("SHOW COLUMNS FROM notifications LIKE 'is_archived'");
-            if ($r && $r->num_rows > 0) return true;
-            if ($tryCreate) {
-                $conn->query("ALTER TABLE notifications ADD COLUMN is_archived TINYINT(1) NOT NULL DEFAULT 0 AFTER is_read");
-                $r2 = $conn->query("SHOW COLUMNS FROM notifications LIKE 'is_archived'");
-                return ($r2 && $r2->num_rows > 0);
-            }
-            return false;
+        if (isset($pdo) && $pdo instanceof PDO) {
+            $r = $pdo->query("SHOW COLUMNS FROM `{$table}` LIKE " . $pdo->quote($column));
+            return ($r && $r->rowCount() > 0);
+        } else {
+            $r = $conn->query("SHOW COLUMNS FROM `{$table}` LIKE '" . $conn->real_escape_string($column) . "'");
+            return ($r && $r->num_rows > 0);
         }
-        return false;
-    } catch (Throwable $t) {
-        error_log("[notifications] ensure_archive_column_exists error: " . $t->getMessage());
+    } catch (Exception $e) {
         return false;
     }
 }
 
 /**
- * Helper wrapper that prefers PDO ($pdo from includes/config.php) else uses $conn (mysqli).
- * Many of the original code paths already handle both; we reuse that approach below.
+ * Ensure notifications table has is_archived column (optional).
+ * If column missing, attempt to add it (best-effort; ignore errors).
+ */
+function ensure_notifications_archived_column() {
+    global $pdo, $conn;
+    try {
+        if (!column_exists_in_table('notifications', 'is_archived')) {
+            $alter = "ALTER TABLE notifications ADD COLUMN is_archived TINYINT(1) NOT NULL DEFAULT 0";
+            if (isset($pdo) && $pdo instanceof PDO) {
+                $pdo->exec($alter);
+                // add index
+                $pdo->exec("ALTER TABLE notifications ADD INDEX (is_archived)");
+            } else {
+                $conn->query($alter);
+                $conn->query("ALTER TABLE notifications ADD INDEX (is_archived)");
+            }
+        }
+    } catch (Exception $e) {
+        // ignore any errors - column is optional for systems that don't want archiving
+    }
+}
+
+// Try to ensure column exists so archived functionality works when supported
+ensure_notifications_archived_column();
+
+/**
+ * Notes:
+ * - Synthetic notifications (auto-generated fallbacks from bins/janitors/contact tables)
+ *   have been removed per your request.
+ * - This file only shows DB-backed notifications (notifications table).
+ * - mark_read now requires notification_id (no implicit creation).
+ * - bin_cleaned is kept (it inserts a real DB notification when a janitor reports cleaning).
  */
 
 // --------------------
@@ -65,25 +80,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     try {
         $action = $_POST['action'];
 
-        // Mark all as read
+        // Mark all as read (applies to currently visible set; if archived param sent, client should call appropriate endpoint)
         if ($action === 'mark_all_read') {
-            if (isset($pdo) && $pdo instanceof PDO) {
-                $pdo->prepare("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE is_read = 0")->execute();
+            if (isset($_POST['archived']) && $_POST['archived'] === '1') {
+                // mark archived notifications as read
+                if (isset($pdo) && $pdo instanceof PDO) {
+                    $stmt = $pdo->prepare("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE COALESCE(is_archived,0) = 1");
+                    $stmt->execute();
+                } else {
+                    $conn->query("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE COALESCE(is_archived,0) = 1");
+                }
             } else {
-                $conn->query("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE is_read = 0");
+                if (isset($pdo) && $pdo instanceof PDO) {
+                    $stmt = $pdo->prepare("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE COALESCE(is_archived,0) = 0");
+                    $stmt->execute();
+                } else {
+                    $conn->query("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE COALESCE(is_archived,0) = 0");
+                }
             }
             echo json_encode(['success' => true, 'message' => 'All notifications marked as read']);
             exit;
         }
 
+        // Archive all (archive active/unarchived notifications)
+        if ($action === 'archive_all') {
+            if (isset($pdo) && $pdo instanceof PDO) {
+                $stmt = $pdo->prepare("UPDATE notifications SET is_archived = 1 WHERE COALESCE(is_archived,0) = 0");
+                $stmt->execute();
+            } else {
+                $conn->query("UPDATE notifications SET is_archived = 1 WHERE COALESCE(is_archived,0) = 0");
+            }
+            echo json_encode(['success' => true, 'message' => 'All notifications archived']);
+            exit;
+        }
+
         // Mark single notification read (requires notification_id)
         if ($action === 'mark_read') {
-            if (empty($_POST['notification_id'])) throw new Exception('Missing notification_id');
+            if (empty($_POST['notification_id'])) {
+                throw new Exception('Missing notification_id');
+            }
             $id = (int)$_POST['notification_id'];
             if ($id <= 0) throw new Exception('Invalid notification id');
 
             if (isset($pdo) && $pdo instanceof PDO) {
-                $pdo->prepare("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE notification_id = ?")->execute([$id]);
+                $stmt = $pdo->prepare("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE notification_id = ?");
+                $stmt->execute([$id]);
             } else {
                 $stmt = $conn->prepare("UPDATE notifications SET is_read = 1, read_at = NOW() WHERE notification_id = ?");
                 if (!$stmt) throw new Exception($conn->error);
@@ -93,6 +134,52 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             }
 
             echo json_encode(['success' => true, 'message' => 'Notification marked as read', 'notification_id' => $id]);
+            exit;
+        }
+
+        // Archive single notification
+        if ($action === 'archive') {
+            if (empty($_POST['notification_id'])) {
+                throw new Exception('Missing notification_id');
+            }
+            $id = (int)$_POST['notification_id'];
+            if ($id <= 0) throw new Exception('Invalid notification id');
+
+            if (isset($pdo) && $pdo instanceof PDO) {
+                $stmt = $pdo->prepare("UPDATE notifications SET is_archived = 1 WHERE notification_id = ?");
+                $stmt->execute([$id]);
+            } else {
+                $stmt = $conn->prepare("UPDATE notifications SET is_archived = 1 WHERE notification_id = ?");
+                if (!$stmt) throw new Exception($conn->error);
+                $stmt->bind_param("i", $id);
+                $stmt->execute();
+                $stmt->close();
+            }
+
+            echo json_encode(['success' => true, 'message' => 'Notification archived', 'notification_id' => $id]);
+            exit;
+        }
+
+        // Unarchive single notification
+        if ($action === 'unarchive') {
+            if (empty($_POST['notification_id'])) {
+                throw new Exception('Missing notification_id');
+            }
+            $id = (int)$_POST['notification_id'];
+            if ($id <= 0) throw new Exception('Invalid notification id');
+
+            if (isset($pdo) && $pdo instanceof PDO) {
+                $stmt = $pdo->prepare("UPDATE notifications SET is_archived = 0 WHERE notification_id = ?");
+                $stmt->execute([$id]);
+            } else {
+                $stmt = $conn->prepare("UPDATE notifications SET is_archived = 0 WHERE notification_id = ?");
+                if (!$stmt) throw new Exception($conn->error);
+                $stmt->bind_param("i", $id);
+                $stmt->execute();
+                $stmt->close();
+            }
+
+            echo json_encode(['success' => true, 'message' => 'Notification unarchived', 'notification_id' => $id]);
             exit;
         }
 
@@ -168,7 +255,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             exit;
         }
 
-        // Clear all notifications (delete)
+        // Delete single notification
+        if ($action === 'delete') {
+            if (empty($_POST['notification_id'])) {
+                throw new Exception('Missing notification_id');
+            }
+            $id = (int)$_POST['notification_id'];
+            if ($id <= 0) throw new Exception('Invalid notification id');
+
+            if (isset($pdo) && $pdo instanceof PDO) {
+                $stmt = $pdo->prepare("DELETE FROM notifications WHERE notification_id = ?");
+                $stmt->execute([$id]);
+            } else {
+                $stmt = $conn->prepare("DELETE FROM notifications WHERE notification_id = ?");
+                if (!$stmt) throw new Exception($conn->error);
+                $stmt->bind_param("i", $id);
+                $stmt->execute();
+                $stmt->close();
+            }
+
+            echo json_encode(['success' => true, 'message' => 'Notification deleted', 'notification_id' => $id]);
+            exit;
+        }
+
+        // Clear all notifications (delete) - unchanged (deletes all rows)
         if ($action === 'clear_all') {
             if (isset($pdo) && $pdo instanceof PDO) {
                 $stmt = $pdo->prepare("DELETE FROM notifications");
@@ -180,22 +290,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             exit;
         }
 
-        // Archive all read notifications
-        if ($action === 'archive_all') {
-            // Try to ensure archive column exists; if not possible, instruct user.
-            $ok = ensure_archive_column_exists(true, isset($pdo)?$pdo:null, isset($conn)?$conn:null);
-            if (!$ok) {
-                throw new Exception('Archive column missing and could not be created. Please run: ALTER TABLE notifications ADD COLUMN is_archived TINYINT(1) NOT NULL DEFAULT 0 AFTER is_read');
-            }
-            if (isset($pdo) && $pdo instanceof PDO) {
-                $pdo->prepare("UPDATE notifications SET is_archived = 1 WHERE is_read = 1")->execute();
-            } else {
-                $conn->query("UPDATE notifications SET is_archived = 1 WHERE is_read = 1");
-            }
-            echo json_encode(['success' => true, 'message' => 'All read notifications archived']);
-            exit;
-        }
-
         throw new Exception('Unknown action');
     } catch (Exception $e) {
         http_response_code(400);
@@ -204,12 +298,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     }
 }
 
-// AJAX GET endpoints for fetching active or archived lists
-if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action'])) {
+// New: lightweight GET JSON endpoint for polling (supports archived filter)
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action']) && $_GET['action'] === 'fetch') {
     header('Content-Type: application/json; charset=utf-8');
-    $action = $_GET['action'];
     try {
         $out = [];
+        $archivedFilter = (isset($_GET['archived']) && $_GET['archived'] === '1') ? 1 : 0;
+
         $hasNotificationsTable = false;
         if (isset($pdo) && $pdo instanceof PDO) {
             $r = $pdo->query("SHOW TABLES LIKE 'notifications'");
@@ -220,133 +315,193 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action'])) {
         }
 
         if ($hasNotificationsTable) {
-            $supportsArchive = ensure_archive_column_exists(false, isset($pdo)?$pdo:null, isset($conn)?$conn:null);
-            $wantArchived = ($action === 'fetch_archived');
-            $archiveCondition = $supportsArchive ? ($wantArchived ? "WHERE is_archived = 1" : "WHERE (is_archived IS NULL OR is_archived = 0)") : "";
-
-            $limit = 200;
             if (isset($pdo) && $pdo instanceof PDO) {
-                $sql = "
-                    SELECT n.notification_id, n.admin_id, n.janitor_id, n.bin_id, n.notification_type,
-                           n.title, n.message, n.is_read, n.created_at,
-                           b.bin_code, CONCAT(j.first_name,' ',j.last_name) AS janitor_name
+                $stmt = $pdo->prepare("
+                    SELECT
+                        n.notification_id,
+                        n.admin_id,
+                        n.janitor_id,
+                        n.bin_id,
+                        n.notification_type,
+                        n.title,
+                        n.message,
+                        n.is_read,
+                        COALESCE(n.is_archived,0) AS is_archived,
+                        n.created_at,
+                        b.bin_code,
+                        CONCAT(j.first_name, ' ', j.last_name) AS janitor_name
                     FROM notifications n
                     LEFT JOIN bins b ON n.bin_id = b.bin_id
                     LEFT JOIN janitors j ON n.janitor_id = j.janitor_id
-                    {$archiveCondition}
+                    WHERE COALESCE(n.is_archived,0) = :arch
                     ORDER BY n.created_at DESC
-                    LIMIT {$limit}
-                ";
-                $stmt = $pdo->query($sql);
+                    LIMIT 100
+                ");
+                $stmt->execute([':arch' => $archivedFilter]);
                 $rows = $stmt ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [];
             } else {
-                $sql = "
-                    SELECT n.notification_id, n.admin_id, n.janitor_id, n.bin_id, n.notification_type,
-                           n.title, n.message, n.is_read, n.created_at,
-                           b.bin_code, CONCAT(j.first_name,' ',j.last_name) AS janitor_name
+                $arch = intval($archivedFilter);
+                $rows = [];
+                $res = $conn->query("
+                    SELECT
+                        n.notification_id,
+                        n.admin_id,
+                        n.janitor_id,
+                        n.bin_id,
+                        n.notification_type,
+                        n.title,
+                        n.message,
+                        n.is_read,
+                        COALESCE(n.is_archived,0) AS is_archived,
+                        n.created_at,
+                        b.bin_code,
+                        CONCAT(j.first_name, ' ', j.last_name) AS janitor_name
                     FROM notifications n
                     LEFT JOIN bins b ON n.bin_id = b.bin_id
                     LEFT JOIN janitors j ON n.janitor_id = j.janitor_id
-                    {$archiveCondition}
+                    WHERE COALESCE(n.is_archived,0) = {$arch}
                     ORDER BY n.created_at DESC
-                    LIMIT {$limit}
-                ";
-                $rows = [];
-                $res = $conn->query($sql);
+                    LIMIT 100
+                ");
                 if ($res) while ($r = $res->fetch_assoc()) $rows[] = $r;
             }
 
             foreach ($rows as $r) {
                 $out[] = [
-                    'notification_id' => isset($r['notification_id']) ? (int)$r['notification_id'] : null,
-                    'title' => $r['title'] ?? '',
-                    'message' => $r['message'] ?? '',
-                    'is_read' => isset($r['is_read']) ? (int)$r['is_read'] : 0,
-                    'created_at' => $r['created_at'] ?? null,
-                    'bin_id' => isset($r['bin_id']) ? (int)$r['bin_id'] : null,
-                    'bin_code' => $r['bin_code'] ?? null,
-                    'janitor_id' => isset($r['janitor_id']) ? (int)$r['janitor_id'] : null,
-                    'janitor_name' => $r['janitor_name'] ?? null,
-                    'notification_type' => $r['notification_type'] ?? 'info'
+                    'notification_id'   => isset($r['notification_id']) ? (int)$r['notification_id'] : null,
+                    'admin_id'          => isset($r['admin_id']) ? (int)$r['admin_id'] : null,
+                    'janitor_id'        => isset($r['janitor_id']) ? (int)$r['janitor_id'] : null,
+                    'bin_id'            => isset($r['bin_id']) ? (int)$r['bin_id'] : null,
+                    'notification_type' => $r['notification_type'] ?? 'info',
+                    'title'             => $r['title'] ?? '',
+                    'message'           => $r['message'] ?? '',
+                    'is_read'           => isset($r['is_read']) ? (int)$r['is_read'] : 0,
+                    'is_archived'       => isset($r['is_archived']) ? (int)$r['is_archived'] : 0,
+                    'created_at'        => $r['created_at'] ?? null,
+                    'bin_code'          => $r['bin_code'] ?? null,
+                    'janitor_name'      => $r['janitor_name'] ?? null
                 ];
             }
         }
 
-        echo json_encode(['success' => true, 'notifications' => $out]);
-        exit;
+        echo json_encode(['success' => true, 'notifications' => $out, 'archived' => $archivedFilter]);
     } catch (Exception $e) {
         http_response_code(500);
         echo json_encode(['success' => false, 'message' => $e->getMessage()]);
-        exit;
     }
+    exit;
 }
 
-// -----------------------------
-// Server-side render (page)
-// -----------------------------
+// --------------------
+// Load DB-backed notifications only (no synthetic fallbacks)
+// Supports archived filter via ?archived=1
+// --------------------
 $notifications = [];
-$archived_notifications = [];
-
+$archivedView = (isset($_GET['archived']) && $_GET['archived'] === '1') ? 1 : 0;
 try {
-    $supportsArchive = ensure_archive_column_exists(false, isset($pdo)?$pdo:null, isset($conn)?$conn:null);
-
-    // Active
-    $whereActive = $supportsArchive ? "WHERE (is_archived IS NULL OR is_archived = 0)" : "";
-    $limit = 1000;
+    $hasNotificationsTable = false;
     if (isset($pdo) && $pdo instanceof PDO) {
-        $stmt = $pdo->query("
-            SELECT n.*, b.bin_code, CONCAT(j.first_name,' ',j.last_name) AS janitor_name
-            FROM notifications n
-            LEFT JOIN bins b ON n.bin_id = b.bin_id
-            LEFT JOIN janitors j ON n.janitor_id = j.janitor_id
-            {$whereActive}
-            ORDER BY n.created_at DESC
-            LIMIT {$limit}
-        ");
-        $notifications = $stmt ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [];
+        $r = $pdo->query("SHOW TABLES LIKE 'notifications'");
+        $hasNotificationsTable = ($r && $r->rowCount() > 0);
     } else {
-        $res = $conn->query("
-            SELECT n.*, b.bin_code, CONCAT(j.first_name,' ',j.last_name) AS janitor_name
-            FROM notifications n
-            LEFT JOIN bins b ON n.bin_id = b.bin_id
-            LEFT JOIN janitors j ON n.janitor_id = j.janitor_id
-            {$whereActive}
-            ORDER BY n.created_at DESC
-            LIMIT {$limit}
-        ");
-        if ($res) while ($r = $res->fetch_assoc()) $notifications[] = $r;
+        $r = $conn->query("SHOW TABLES LIKE 'notifications'");
+        $hasNotificationsTable = ($r && $r->num_rows > 0);
     }
 
-    // Archived (if supported)
-    if ($supportsArchive) {
+    if ($hasNotificationsTable) {
         if (isset($pdo) && $pdo instanceof PDO) {
-            $stmt = $pdo->query("
-                SELECT n.*, b.bin_code, CONCAT(j.first_name,' ',j.last_name) AS janitor_name
+            $stmt = $pdo->prepare("
+                SELECT
+                    n.notification_id,
+                    n.admin_id,
+                    n.janitor_id,
+                    n.bin_id,
+                    n.notification_type,
+                    n.title,
+                    n.message,
+                    n.is_read,
+                    COALESCE(n.is_archived,0) AS is_archived,
+                    n.created_at,
+                    n.read_at,
+                    b.bin_code,
+                    CONCAT(j.first_name, ' ', j.last_name) AS janitor_name
                 FROM notifications n
                 LEFT JOIN bins b ON n.bin_id = b.bin_id
                 LEFT JOIN janitors j ON n.janitor_id = j.janitor_id
-                WHERE is_archived = 1
+                WHERE COALESCE(n.is_archived,0) = :arch
                 ORDER BY n.created_at DESC
-                LIMIT {$limit}
+                LIMIT 1000
             ");
-            $archived_notifications = $stmt ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [];
+            $stmt->execute([':arch' => $archivedView]);
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            $adminStmt = $pdo->prepare("SELECT * FROM admins WHERE admin_id = ? LIMIT 1");
+            foreach ($rows as $row) {
+                $row['admin_name'] = null;
+                if (!empty($row['admin_id'])) {
+                    try {
+                        $adminStmt->execute([(int)$row['admin_id']]);
+                        $adminRow = $adminStmt->fetch(PDO::FETCH_ASSOC);
+                        if ($adminRow) {
+                            if (!empty($adminRow['username'])) $row['admin_name'] = $adminRow['username'];
+                            elseif (!empty($adminRow['first_name']) || !empty($adminRow['last_name'])) $row['admin_name'] = trim(($adminRow['first_name'] ?? '') . ' ' . ($adminRow['last_name'] ?? ''));
+                            elseif (!empty($adminRow['name'])) $row['admin_name'] = $adminRow['name'];
+                            else $row['admin_name'] = 'Admin #' . ($adminRow['admin_id'] ?? $row['admin_id']);
+                        }
+                    } catch (Exception $e) {
+                        $row['admin_name'] = 'Admin #' . (int)$row['admin_id'];
+                    }
+                }
+                $notifications[] = $row;
+            }
         } else {
+            $arch = intval($archivedView);
             $res = $conn->query("
-                SELECT n.*, b.bin_code, CONCAT(j.first_name,' ',j.last_name) AS janitor_name
+                SELECT
+                    n.notification_id,
+                    n.admin_id,
+                    n.janitor_id,
+                    n.bin_id,
+                    n.notification_type,
+                    n.title,
+                    n.message,
+                    n.is_read,
+                    COALESCE(n.is_archived,0) AS is_archived,
+                    n.created_at,
+                    n.read_at,
+                    b.bin_code,
+                    CONCAT(j.first_name, ' ', j.last_name) AS janitor_name
                 FROM notifications n
                 LEFT JOIN bins b ON n.bin_id = b.bin_id
                 LEFT JOIN janitors j ON n.janitor_id = j.janitor_id
-                WHERE is_archived = 1
+                WHERE COALESCE(n.is_archived,0) = {$arch}
                 ORDER BY n.created_at DESC
-                LIMIT {$limit}
+                LIMIT 1000
             ");
-            if ($res) while ($r = $res->fetch_assoc()) $archived_notifications[] = $r;
+            if ($res) {
+                while ($row = $res->fetch_assoc()) {
+                    $row['admin_name'] = null;
+                    if (!empty($row['admin_id'])) {
+                        if ($stmtA = $conn->prepare("SELECT * FROM admins WHERE admin_id = ? LIMIT 1")) {
+                            $stmtA->bind_param("i", $row['admin_id']);
+                            $stmtA->execute();
+                            $r2 = $stmtA->get_result()->fetch_assoc();
+                            if ($r2) {
+                                if (!empty($r2['username'])) $row['admin_name'] = $r2['username'];
+                                elseif (!empty($r2['first_name']) || !empty($r2['last_name'])) $row['admin_name'] = trim(($r2['first_name'] ?? '') . ' ' . ($r2['last_name'] ?? ''));
+                                elseif (!empty($r2['name'])) $row['admin_name'] = $r2['name'];
+                                else $row['admin_name'] = 'Admin #' . ($r2['admin_id'] ?? $row['admin_id']);
+                            }
+                            $stmtA->close();
+                        }
+                    }
+                    $notifications[] = $row;
+                }
+            }
         }
     }
 } catch (Exception $e) {
-    error_log('[notifications] render error: ' . $e->getMessage());
+    error_log("[notifications] error loading DB notifications: " . $e->getMessage());
     $notifications = [];
-    $archived_notifications = [];
 }
 ?>
 <!DOCTYPE html>
@@ -361,12 +516,6 @@ try {
   <style>
     #notifToastContainer { position: fixed; top: 1rem; right: 1rem; z-index: 2000; }
     .table-light td { opacity: 0.9; }
-    .archived-card { margin-top: 1.5rem; opacity: 0.95; }
-    /* Make the Archived header green and match the "Recent Reports" style */
-    .archived-card .card-header h5 { color: #198754 !important; }
-    .archived-card .card-header { cursor: pointer; user-select: none; }
-    .archived-collapsed .card-body { display: none; }
-    .archived-toggle-hint { font-size: 0.9rem; color: #6c757d; margin-left: 8px; }
   </style>
 </head>
 <body>
@@ -394,10 +543,16 @@ try {
         <h1 class="page-title">Notifications & Logs</h1>
         <p class="page-subtitle">System notifications and activity logs</p>
       </div>
+
+      <!-- Buttons: Mark All Read | Archive All | Archived (toggle) | Clear All -->
       <div class="d-flex gap-2 align-items-center">
         <button class="btn btn-sm btn-outline-secondary" id="markAllReadBtn"><i class="fas fa-check-double me-1"></i>Mark All as Read</button>
+        <button class="btn btn-sm btn-outline-warning" id="archiveAllBtn"><i class="fas fa-box-archive me-1"></i>Archive All</button>
+
+        <!-- Archived toggle placed near Clear All (as requested) -->
+        <button class="btn btn-sm btn-outline-info" id="viewArchivedBtn"><i class="fas fa-archive me-1"></i>Archived</button>
+
         <button class="btn btn-sm btn-outline-danger" id="clearNotificationsBtn"><i class="fas fa-trash-alt me-1"></i>Clear All</button>
-        <button class="btn btn-sm btn-outline-secondary" id="archiveReadBtn"><i class="fas fa-archive me-1"></i>Archive all</button>
       </div>
     </div>
 
@@ -427,22 +582,32 @@ try {
                 $title = e($n['title'] ?? '');
                 $message = e($n['message'] ?? '');
                 $target = '-';
-                if (!empty($n['bin_id'])) $target = e($n['bin_code'] ?? ("Bin #{$n['bin_id']}"));
-                elseif (!empty($n['janitor_id'])) $target = e($n['janitor_name'] ?? ("Janitor #{$n['janitor_id']}"));
+                if (!empty($n['bin_id'])) {
+                  $target = e($n['bin_code'] ?? ("Bin #{$n['bin_id']}"));
+                } elseif (!empty($n['janitor_id'])) {
+                  $target = e($n['janitor_name'] ?? ("Janitor #{$n['janitor_id']}"));
+                } elseif (!empty($n['admin_id'])) {
+                  $target = e($n['admin_name'] ?? ("Admin #{$n['admin_id']}"));
+                }
                 $nid = !empty($n['notification_id']) ? (int)$n['notification_id'] : null;
                 $isRead = (int)($n['is_read'] ?? 0) === 1;
+                $isArchived = (int)($n['is_archived'] ?? 0) === 1;
               ?>
               <tr class="<?php echo $isRead ? 'table-light' : ''; ?>" data-id="<?php echo $nid ?? ''; ?>">
                 <td><?php echo $timeDisplay; ?></td>
-                <td><?php echo ucfirst($type); ?></td>
+                <td><?php echo ucfirst($type); echo $isArchived ? ' <small class="text-muted">(archived)</small>' : ''; ?></td>
                 <td><?php echo $title; ?></td>
                 <td class="d-none d-md-table-cell"><small class="text-muted"><?php echo $message; ?></small></td>
                 <td class="d-none d-lg-table-cell"><?php echo $target; ?></td>
                 <td class="text-end">
                   <?php if ($nid !== null && !$isRead): ?>
-                    <button class="btn btn-sm btn-success mark-read-btn" data-id="<?php echo $nid; ?>"><i class="fas fa-check me-1"></i>Read</button>
-                  <?php else: ?>
+                    <button class="btn btn-sm btn-success mark-read-btn me-2" data-id="<?php echo $nid; ?>"><i class="fas fa-check me-1"></i>Read</button>
+                    <button class="btn btn-sm btn-outline-danger delete-btn" data-id="<?php echo $nid; ?>"><i class="fas fa-trash-alt me-1"></i>Delete</button>
+                  <?php elseif ($nid !== null && $isRead): ?>
                     <span class="text-muted small">Read</span>
+                    <button class="btn btn-sm btn-outline-danger ms-2 delete-btn" data-id="<?php echo $nid; ?>"><i class="fas fa-trash-alt me-1"></i>Delete</button>
+                  <?php else: ?>
+                    <span class="text-muted small">—</span>
                   <?php endif; ?>
                 </td>
               </tr>
@@ -452,58 +617,6 @@ try {
         </div>
       </div>
     </div>
-
-    <!-- Archived (collapsed by default) -->
-    <div class="card archived-card archived-collapsed" id="archivedCard">
-      <div class="card-header" id="archivedCardHeader" role="button" aria-expanded="false" tabindex="0">
-        <h5 class="mb-0 text-success">
-          <i class="fa-solid fa-box-archive me-2"></i>Archived Notifications
-          <span class="archived-toggle-hint" id="archHint"> (click to expand)</span>
-        </h5>
-      </div>
-
-      <div class="card-body p-0" id="archivedCardBody" aria-hidden="true">
-        <div class="table-responsive">
-          <table class="table mb-0">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Type</th>
-                <th>Title</th>
-                <th class="d-none d-md-table-cell">Message</th>
-                <th class="d-none d-lg-table-cell">Target</th>
-                <th class="text-end">Status</th>
-              </tr>
-            </thead>
-            <tbody id="archivedNotificationsTableBody">
-              <?php if (empty($archived_notifications)): ?>
-                <tr><td colspan="6" class="text-center py-4 text-muted">No archived notifications</td></tr>
-              <?php else: foreach ($archived_notifications as $n):
-                $time = $n['created_at'] ?? null;
-                $timeDisplay = $time ? e(date('Y-m-d H:i', strtotime($time))) : '-';
-                $type = e($n['notification_type'] ?? 'info');
-                $title = e($n['title'] ?? '');
-                $message = e($n['message'] ?? '');
-                $target = '-';
-                if (!empty($n['bin_id'])) $target = e($n['bin_code'] ?? ("Bin #{$n['bin_id']}"));
-                elseif (!empty($n['janitor_id'])) $target = e($n['janitor_name'] ?? ("Janitor #{$n['janitor_id']}"));
-                $isRead = (int)($n['is_read'] ?? 0) === 1;
-              ?>
-              <tr class="table-light" data-id="<?php echo (int)$n['notification_id']; ?>">
-                <td><?php echo $timeDisplay; ?></td>
-                <td><?php echo ucfirst($type); ?></td>
-                <td><?php echo $title; ?></td>
-                <td class="d-none d-md-table-cell"><small class="text-muted"><?php echo $message; ?></small></td>
-                <td class="d-none d-lg-table-cell"><?php echo $target; ?></td>
-                <td class="text-end"><span class="text-muted small"><?php echo $isRead ? 'Read' : 'Unread'; ?></span></td>
-              </tr>
-              <?php endforeach; endif; ?>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-
   </main>
 </div>
 
@@ -513,6 +626,8 @@ try {
 <script src="js/bootstrap.bundle.min.js"></script>
 <script>
 (function() {
+  let viewingArchived = <?php echo $archivedView ? 'true' : 'false'; ?>;
+
   function showToast(msg, type = 'info') {
     const id = 'toast-' + Math.random().toString(36).slice(2, 9);
     const bg = { info: 'bg-info text-white', success: 'bg-success text-white', danger: 'bg-danger text-white', warning: 'bg-warning text-dark' }[type] || 'bg-secondary text-white';
@@ -522,6 +637,22 @@ try {
     new bootstrap.Toast(el).show();
     el.addEventListener('hidden.bs.toast', function(){ el.remove(); });
   }
+
+  // UI: initialize Archived button state
+  function updateArchivedButtonUI() {
+    const $btn = $('#viewArchivedBtn');
+    if (viewingArchived) {
+      $btn.removeClass('btn-outline-info').addClass('btn-outline-secondary').text('Archived (Viewing)');
+      // when viewing archived, we hide Archive All (since it's for active) and change Mark All Read to operate on archived if needed
+      $('#archiveAllBtn').hide();
+      $('#markAllReadBtn').data('archived', '1');
+    } else {
+      $btn.removeClass('btn-outline-secondary').addClass('btn-outline-info').html('<i class="fas fa-archive me-1"></i>Archived');
+      $('#archiveAllBtn').show();
+      $('#markAllReadBtn').data('archived', '0');
+    }
+  }
+  updateArchivedButtonUI();
 
   // Mark single notification (requires data-id)
   $(document).on('click', '.mark-read-btn', function () {
@@ -537,8 +668,6 @@ try {
         const $row = $btn.closest('tr');
         $row.addClass('table-light');
         $row.find('.mark-read-btn').remove();
-        // update action cell to "Read"
-        $row.find('td.text-end').html('<span class="text-muted small">Read</span>');
         showToast(resp.message || 'Marked as read', 'success');
       } else {
         showToast((resp && resp.message) ? resp.message : 'Failed to mark', 'danger');
@@ -551,17 +680,39 @@ try {
     });
   });
 
-  // Mark all as read
+  // Delete
+  $(document).on('click', '.delete-btn', function() {
+    const $btn = $(this);
+    const id = $btn.data('id');
+    if (!id) return showToast('Cannot delete', 'warning');
+    if (!confirm('Delete this notification?')) return;
+    $btn.prop('disabled', true).text('Deleting...');
+    $.post('notifications.php', { action: 'delete', notification_id: id }, function(r) {
+      if (r && r.success) {
+        $btn.closest('tr').fadeOut(200, function(){ $(this).remove(); });
+        showToast('Deleted', 'success');
+      } else {
+        showToast((r && r.message) ? r.message : 'Failed', 'danger');
+        $btn.prop('disabled', false).html('<i class="fas fa-trash-alt me-1"></i>Delete');
+      }
+    }, 'json').fail(function(xhr) {
+      const msg = xhr && xhr.responseJSON && xhr.responseJSON.message ? xhr.responseJSON.message : 'Server error';
+      showToast(msg, 'danger');
+      $btn.prop('disabled', false).html('<i class="fas fa-trash-alt me-1"></i>Delete');
+    });
+  });
+
+  // Mark all as read (applies to active or archived depending on viewing state)
   $('#markAllReadBtn').on('click', function() {
     if (!confirm('Mark all as read?')) return;
     const $btn = $(this);
+    const archivedFlag = viewingArchived ? '1' : '0';
     $btn.prop('disabled', true).text('Marking all...');
-    $.post('notifications.php', { action: 'mark_all_read' }, function(r) {
+    $.post('notifications.php', { action: 'mark_all_read', archived: archivedFlag }, function(r) {
       if (r && r.success) {
         $('#notificationsTableBody tr').each(function() {
           $(this).addClass('table-light');
           $(this).find('.mark-read-btn').remove();
-          $(this).find('td.text-end').html('<span class="text-muted small">Read</span>');
         });
         showToast('All notifications marked as read', 'success');
       } else {
@@ -570,7 +721,23 @@ try {
     }, 'json').always(function(){ $btn.prop('disabled', false).html('<i class="fas fa-check-double me-1"></i>Mark All as Read'); });
   });
 
-  // Clear all
+  // Archive All (archives active/unarchived notifications)
+  $('#archiveAllBtn').on('click', function() {
+    if (!confirm('Archive all current (active) notifications?')) return;
+    const $btn = $(this);
+    $btn.prop('disabled', true).text('Archiving...');
+    $.post('notifications.php', { action: 'archive_all' }, function(r) {
+      if (r && r.success) {
+        // remove active rows from UI; when polling runs it will respect the viewingArchived state
+        $('#notificationsTableBody').html('<tr><td colspan="6" class="text-center py-4 text-muted">No notifications found</td></tr>');
+        showToast('All notifications archived', 'info');
+      } else {
+        showToast((r && r.message) ? r.message : 'Failed', 'danger');
+      }
+    }, 'json').always(function(){ $btn.prop('disabled', false).html('<i class="fas fa-box-archive me-1"></i>Archive All'); });
+  });
+
+  // Clear all (deletes everything)
   $('#clearNotificationsBtn').on('click', function() {
     if (!confirm('Clear all notifications? This will delete them permanently.')) return;
     const $btn = $(this);
@@ -578,7 +745,6 @@ try {
     $.post('notifications.php', { action: 'clear_all' }, function(r) {
       if (r && r.success) {
         $('#notificationsTableBody').html('<tr><td colspan="6" class="text-center py-4 text-muted">No notifications found</td></tr>');
-        $('#archivedNotificationsTableBody').html('<tr><td colspan="6" class="text-center py-4 text-muted">No archived notifications</td></tr>');
         showToast('Notifications cleared', 'success');
       } else {
         showToast((r && r.message) ? r.message : 'Failed', 'danger');
@@ -586,47 +752,19 @@ try {
     }, 'json').always(function(){ $btn.prop('disabled', false).html('<i class="fas fa-trash-alt me-1"></i>Clear All'); });
   });
 
-  // Archive all read notifications
-  $('#archiveReadBtn').on('click', function() {
-    if (!confirm('Archive all notifications that have been marked read?')) return;
-    const $btn = $(this);
-    $btn.prop('disabled', true).text('Archiving...');
-    $.post('notifications.php', { action: 'archive_all' }, function(r) {
-      if (r && r.success) {
-        // Move read rows to archived table (UI only)
-        $('#notificationsTableBody tr.table-light').each(function() {
-          const $tr = $(this);
-          const cells = $tr.find('td').toArray().slice(0,5).map(td => $(td).html());
-          const archHtml = '<tr class="table-light" data-id="'+($tr.data('id')||'')+'">'
-            + '<td>' + (cells[0]||'-') + '</td>'
-            + '<td>' + (cells[1]||'-') + '</td>'
-            + '<td>' + (cells[2]||'-') + '</td>'
-            + '<td class="d-none d-md-table-cell"><small class="text-muted">' + (cells[3]||'') + '</small></td>'
-            + '<td class="d-none d-lg-table-cell">' + (cells[4]||'-') + '</td>'
-            + '<td class="text-end"><span class="text-muted small">Read</span></td>'
-            + '</tr>';
-          if ($('#archivedNotificationsTableBody tr').length === 1 && $('#archivedNotificationsTableBody tr td').first().hasClass('text-muted')) {
-            $('#archivedNotificationsTableBody').html(archHtml);
-          } else {
-            $('#archivedNotificationsTableBody').prepend(archHtml);
-          }
-          $tr.remove();
-        });
-        if ($('#notificationsTableBody tr').length === 0) {
-          $('#notificationsTableBody').html('<tr><td colspan="6" class="text-center py-4 text-muted">No notifications found</td></tr>');
-        }
-        showToast(r.message || 'Archived read notifications', 'success');
-      } else {
-        showToast((r && r.message) ? r.message : 'Failed to archive', 'danger');
-      }
-    }, 'json').always(function(){ $btn.prop('disabled', false).html('<i class="fas fa-archive me-1"></i>Archive all'); });
+  // Toggle Archived view (button placed near Clear All)
+  $('#viewArchivedBtn').on('click', function(e){
+    e.preventDefault();
+    viewingArchived = !viewingArchived;
+    updateArchivedButtonUI();
+    // refresh notifications immediately with archived filter
+    refreshNotifications();
   });
 
-  // Polling: refresh active and archived lists
-  let archivedVisible = false;
-
-  function refreshActive() {
-    $.getJSON('notifications.php', { action: 'fetch' })
+  // Auto-refresh / poller will include archived filter
+  function refreshNotifications() {
+    const archivedParam = viewingArchived ? '1' : '0';
+    $.getJSON('notifications.php', { action: 'fetch', archived: archivedParam })
       .done(function(resp) {
         if (!resp || !resp.success || !Array.isArray(resp.notifications)) return;
         const $tbody = $('#notificationsTableBody');
@@ -636,85 +774,58 @@ try {
         }
         const rows = resp.notifications.map(function(n){
           const isRead = parseInt(n.is_read || 0, 10) === 1;
+          const isArchived = parseInt(n.is_archived || 0, 10) === 1;
           const time = n.created_at ? new Date(n.created_at).toLocaleString() : '-';
           let target = '-';
           if (n.bin_id) target = n.bin_code ? n.bin_code : 'Bin #' + n.bin_id;
           else if (n.janitor_id) target = n.janitor_name ? n.janitor_name : 'Janitor #' + n.janitor_id;
           else if (n.admin_id) target = 'Admin #' + (n.admin_id || '');
-          const actions = !isRead ? '<button class="btn btn-sm btn-success mark-read-btn" data-id="'+n.notification_id+'"><i class="fas fa-check me-1"></i>Read</button>' : '<span class="text-muted small">Read</span>';
+          const badgeType = (n.notification_type || 'info').charAt(0).toUpperCase() + (n.notification_type || 'info').slice(1);
+          const actions = !isRead
+            ? '<button class="btn btn-sm btn-success mark-read-btn me-2" data-id="'+n.notification_id+'"><i class="fas fa-check me-1"></i>Read</button><button class="btn btn-sm btn-outline-danger delete-btn" data-id="'+n.notification_id+'"><i class="fas fa-trash-alt me-1"></i>Delete</button>'
+            : '<span class="text-muted small">Read</span><button class="btn btn-sm btn-outline-danger ms-2 delete-btn" data-id="'+n.notification_id+'"><i class="fas fa-trash-alt me-1"></i>Delete</button>';
+          const archivedLabel = isArchived ? ' <small class="text-muted">(archived)</small>' : '';
           return '<tr class="'+(isRead ? 'table-light' : '')+'" data-id="'+n.notification_id+'">'
-            + '<td>' + time + '</td>'
-            + '<td>' + (n.notification_type ? (n.notification_type.charAt(0).toUpperCase() + n.notification_type.slice(1)) : 'Info') + '</td>'
-            + '<td>' + $('<div/>').text(n.title || '').html() + '</td>'
-            + '<td class="d-none d-md-table-cell"><small class="text-muted">' + $('<div/>').text(n.message || '').html() + '</small></td>'
-            + '<td class="d-none d-lg-table-cell">' + $('<div/>').text(target).html() + '</td>'
+            + '<td>' + $('<div>').text(time).html() + '</td>'
+            + '<td>' + $('<div>').text(badgeType).html() + (isArchived ? ' <small class="text-muted">(archived)</small>' : '') + '</td>'
+            + '<td>' + $('<div>').text(n.title || '').html() + '</td>'
+            + '<td class="d-none d-md-table-cell"><small class="text-muted">' + $('<div>').text(n.message || '').html() + '</small></td>'
+            + '<td class="d-none d-lg-table-cell">' + $('<div>').text(target).html() + '</td>'
             + '<td class="text-end">' + actions + '</td>'
             + '</tr>';
         }).join('');
         $tbody.html(rows);
-      });
+      })
+      .fail(function(){ /* silent - will retry on next interval */ });
   }
 
-  function refreshArchived() {
-    if (!archivedVisible) return; // only fetch archived when visible
-    $.getJSON('notifications.php', { action: 'fetch_archived' })
-      .done(function(resp) {
-        if (!resp || !resp.success || !Array.isArray(resp.notifications)) return;
-        const $tbody = $('#archivedNotificationsTableBody');
-        if (resp.notifications.length === 0) {
-          $tbody.html('<tr><td colspan="6" class="text-center py-4 text-muted">No archived notifications</td></tr>');
-          return;
-        }
-        const rows = resp.notifications.map(function(n){
-          const time = n.created_at ? new Date(n.created_at).toLocaleString() : '-';
-          let target = '-';
-          if (n.bin_id) target = n.bin_code ? n.bin_code : 'Bin #' + n.bin_id;
-          else if (n.janitor_id) target = n.janitor_name ? n.janitor_name : 'Janitor #' + n.janitor_id;
-          else if (n.admin_id) target = 'Admin #' + (n.admin_id || '');
-          const isRead = parseInt(n.is_read || 0, 10) === 1;
-          return '<tr class="table-light" data-id="'+n.notification_id+'">'
-            + '<td>' + time + '</td>'
-            + '<td>' + (n.notification_type ? (n.notification_type.charAt(0).toUpperCase() + n.notification_type.slice(1)) : 'Info') + '</td>'
-            + '<td>' + $('<div/>').text(n.title || '').html() + '</td>'
-            + '<td class="d-none d-md-table-cell"><small class="text-muted">' + $('<div/>').text(n.message || '').html() + '</small></td>'
-            + '<td class="d-none d-lg-table-cell">' + $('<div/>').text(target).html() + '</td>'
-            + '<td class="text-end"><span class="text-muted small">' + (isRead ? 'Read' : 'Unread') + '</span></td>'
-            + '</tr>';
-        }).join('');
-        $tbody.html(rows);
-      });
-  }
-
-  // initial load + polling
-  refreshActive();
-  // archived is hidden by default, only refresh when user expands
-  setInterval(function(){ refreshActive(); refreshArchived(); }, 5000);
-
-  // Toggle archived card visibility (collapsed by default)
-  const $archHeader = $('#archivedCardHeader');
-  $archHeader.on('click keypress', function(e) {
-    if (e.type === 'keypress' && e.key !== 'Enter' && e.key !== ' ') return;
-    const $archCard = $('#archivedCard');
-    const $body = $('#archivedCardBody');
-    const expanded = $archCard.hasClass('archived-collapsed') === false;
-    if (expanded) {
-      // collapse
-      $archCard.addClass('archived-collapsed');
-      $body.attr('aria-hidden', 'true');
-      $('#archHint').text(' (click to expand)');
-      archivedVisible = false;
-    } else {
-      // expand
-      $archCard.removeClass('archived-collapsed');
-      $body.attr('aria-hidden', 'false');
-      $('#archHint').text(' (click to collapse)');
-      archivedVisible = true;
-      // refresh archived immediately when opening
-      refreshArchived();
-    }
+  // initial load + poll every 5 seconds
+  $(document).ready(function(){
+    updateArchivedButtonUI();
+    refreshNotifications();
+    setInterval(refreshNotifications, 5000);
   });
 
 })();
 </script>
+
+<!-- Fallback wiring: ensure notification bell works correctly -->
+<script>
+  document.addEventListener('DOMContentLoaded', function() {
+    try {
+      const notifBtn = document.getElementById('notificationsBtn');
+      if (notifBtn) {
+        notifBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          if (typeof openNotificationsModal === 'function') openNotificationsModal(e);
+          else if (typeof showModalById === 'function') showModalById('notificationsModal');
+        });
+      }
+    } catch (err) {
+      console.warn('Header fallback handlers error', err);
+    }
+  });
+</script>
+
 </body>
 </html>

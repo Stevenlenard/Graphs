@@ -2,7 +2,7 @@
 require_once 'includes/config.php';
 
 // Add near top of file (once): include the helper
-// include_once __DIR__ . '/includes/janitor-alerts-functions.php';
+include_once __DIR__ . '/includes/janitor-alerts-functions.php';
 
 // Basic auth + janitor check
 if (!isLoggedIn()) {
@@ -36,7 +36,7 @@ function column_exists_in_table($table, $column) {
 }
 
 /**
- * Ensure janitor_alerts table exists.
+ * Ensure janitor_alerts table exists and has is_archived column.
  */
 function ensure_janitor_alerts_table() {
     global $pdo, $conn;
@@ -53,62 +53,59 @@ function ensure_janitor_alerts_table() {
         $exists = false;
     }
 
-    if ($exists) return;
+    if (!$exists) {
+        // Create table
+        $sql = "
+          CREATE TABLE IF NOT EXISTS janitor_alerts (
+            alert_id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            notification_id INT NULL,
+            janitor_id INT NULL,
+            bin_id INT NULL,
+            title VARCHAR(255) NOT NULL,
+            message TEXT,
+            is_read TINYINT(1) NOT NULL DEFAULT 0,
+            is_archived TINYINT(1) NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX (janitor_id),
+            INDEX (bin_id),
+            INDEX (notification_id),
+            INDEX (is_archived)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        ";
 
-    // Create table
-    $sql = "
-      CREATE TABLE IF NOT EXISTS janitor_alerts (
-        alert_id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-        notification_id INT NULL,
-        janitor_id INT NULL,
-        bin_id INT NULL,
-        title VARCHAR(255) NOT NULL,
-        message TEXT,
-        is_read TINYINT(1) NOT NULL DEFAULT 0,
-        is_archived TINYINT(1) NOT NULL DEFAULT 0,
-        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        INDEX (janitor_id),
-        INDEX (bin_id),
-        INDEX (notification_id),
-        INDEX (is_archived)
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-    ";
-
-    if (isset($pdo) && $pdo instanceof PDO) {
-        $pdo->exec($sql);
-    } else {
-        $conn->query($sql);
-    }
-}
-
-/**
- * Ensure janitor_alerts has is_archived column (try create if requested)
- */
-function ensure_janitor_alerts_archive_column_exists($attemptCreate = false) {
-    global $pdo, $conn;
-    try {
-        if (isset($pdo) && $pdo instanceof PDO) {
-            $r = $pdo->query("SHOW COLUMNS FROM janitor_alerts LIKE 'is_archived'");
-            if ($r && $r->rowCount() > 0) return true;
-            if ($attemptCreate) {
-                $pdo->exec("ALTER TABLE janitor_alerts ADD COLUMN is_archived TINYINT(1) NOT NULL DEFAULT 0 AFTER is_read");
-                $r2 = $pdo->query("SHOW COLUMNS FROM janitor_alerts LIKE 'is_archived'");
-                return ($r2 && $r2->rowCount() > 0);
+        try {
+            if (isset($pdo) && $pdo instanceof PDO) {
+                $pdo->exec($sql);
+            } else {
+                $conn->query($sql);
             }
-            return false;
-        } else {
-            $r = $conn->query("SHOW COLUMNS FROM janitor_alerts LIKE 'is_archived'");
-            if ($r && $r->num_rows > 0) return true;
-            if ($attemptCreate) {
-                $conn->query("ALTER TABLE janitor_alerts ADD COLUMN is_archived TINYINT(1) NOT NULL DEFAULT 0 AFTER is_read");
-                $r2 = $conn->query("SHOW COLUMNS FROM janitor_alerts LIKE 'is_archived'");
-                return ($r2 && $r2->num_rows > 0);
-            }
-            return false;
+        } catch (Exception $e) {
+            // ignore creation error here
         }
-    } catch (Exception $e) {
-        error_log("[janitor_alerts] archive column check failed: " . $e->getMessage());
-        return false;
+    } else {
+        // Table exists: ensure is_archived column exists
+        if (!column_exists_in_table('janitor_alerts', 'is_archived')) {
+            $alter = "ALTER TABLE janitor_alerts ADD COLUMN is_archived TINYINT(1) NOT NULL DEFAULT 0";
+            try {
+                if (isset($pdo) && $pdo instanceof PDO) {
+                    $pdo->exec($alter);
+                } else {
+                    $conn->query($alter);
+                }
+            } catch (Exception $e) {
+                // ignore
+            }
+            // add index if possible
+            try {
+                if (isset($pdo) && $pdo instanceof PDO) {
+                    $pdo->exec("ALTER TABLE janitor_alerts ADD INDEX (is_archived)");
+                } else {
+                    $conn->query("ALTER TABLE janitor_alerts ADD INDEX (is_archived)");
+                }
+            } catch (Exception $e) {
+                // ignore
+            }
+        }
     }
 }
 
@@ -124,6 +121,7 @@ function insert_janitor_alert($params) {
     $title = isset($params['title']) ? $params['title'] : '';
     $message = isset($params['message']) ? $params['message'] : '';
     $is_read = isset($params['is_read']) ? (int)$params['is_read'] : 0;
+    $is_archived = isset($params['is_archived']) ? (int)$params['is_archived'] : 0;
 
     try {
         // Duplicate prevention
@@ -157,14 +155,15 @@ function insert_janitor_alert($params) {
         }
 
         if (isset($pdo) && $pdo instanceof PDO) {
-            $ins = $pdo->prepare("INSERT INTO janitor_alerts (notification_id, janitor_id, bin_id, title, message, is_read, is_archived, created_at) VALUES (:nid, :jid, :bid, :title, :msg, :isread, 0, NOW())");
+            $ins = $pdo->prepare("INSERT INTO janitor_alerts (notification_id, janitor_id, bin_id, title, message, is_read, is_archived, created_at) VALUES (:nid, :jid, :bid, :title, :msg, :isread, :isarch, NOW())");
             $ins->execute([
                 ':nid' => $notification_id,
                 ':jid' => $janitor_id,
                 ':bid' => $bin_id,
                 ':title' => $title,
                 ':msg' => $message,
-                ':isread' => $is_read
+                ':isread' => $is_read,
+                ':isarch' => $is_archived
             ]);
             return (int)$pdo->lastInsertId();
         } else {
@@ -174,7 +173,8 @@ function insert_janitor_alert($params) {
             $titleEsc = $conn->real_escape_string($title);
             $msgEsc = $conn->real_escape_string($message);
             $isReadVal = intval($is_read);
-            $sql = "INSERT INTO janitor_alerts (notification_id, janitor_id, bin_id, title, message, is_read, is_archived, created_at) VALUES ({$nidVal}, {$jidVal}, {$bidVal}, '{$titleEsc}', '{$msgEsc}', {$isReadVal}, 0, NOW())";
+            $isArchVal = intval($is_archived);
+            $sql = "INSERT INTO janitor_alerts (notification_id, janitor_id, bin_id, title, message, is_read, is_archived, created_at) VALUES ({$nidVal}, {$jidVal}, {$bidVal}, '{$titleEsc}', '{$msgEsc}', {$isReadVal}, {$isArchVal}, NOW())";
             $conn->query($sql);
             return $conn->insert_id ?? null;
         }
@@ -244,13 +244,15 @@ function detect_and_create_bin_full_alerts_for_janitor($janitorId) {
         $title = "Bin full: {$binDisplay}";
         $message = "Assigned janitor needs to empty {$binDisplay}.";
 
+        // Directly insert into janitor_alerts (notification_id left NULL)
         insert_janitor_alert([
             'notification_id' => null,
             'janitor_id' => $janitorId,
             'bin_id' => $bin_id,
             'title' => $title,
             'message' => $message,
-            'is_read' => 0
+            'is_read' => 0,
+            'is_archived' => 0
         ]);
     }
 }
@@ -263,6 +265,7 @@ function import_admin_messages_to_janitor_alerts($janitorId) {
     $candidateTables = ['admin_notifications', 'admin_messages', 'messages', 'contact_messages', 'contact', 'inquiries'];
     foreach ($candidateTables as $tbl) {
         try {
+            // check table exists
             $exists = false;
             if (isset($pdo) && $pdo instanceof PDO) {
                 $r = $pdo->query("SHOW TABLES LIKE " . $pdo->quote($tbl));
@@ -273,8 +276,10 @@ function import_admin_messages_to_janitor_alerts($janitorId) {
             }
             if (!$exists) continue;
 
+            // determine columns present and build query accordingly
             $rows = [];
             if (isset($pdo) && $pdo instanceof PDO) {
+                // Try to select common columns if they exist
                 $cols = ['id','admin_id','janitor_id','target_janitor_id','title','subject','message','body','created_at','bin_id'];
                 $selectCols = [];
                 foreach ($cols as $c) {
@@ -282,6 +287,7 @@ function import_admin_messages_to_janitor_alerts($janitorId) {
                 }
                 if (empty($selectCols)) continue;
                 $select = implode(',', array_map(function($c){ return "COALESCE({$c}, '') AS {$c}"; }, $selectCols));
+                // Fetch rows that are either targeted to this janitor or likely broadcast attention
                 $sql = "SELECT {$select} FROM {$tbl} ORDER BY created_at DESC LIMIT 200";
                 $stmt = $pdo->query($sql);
                 if ($stmt) $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -292,10 +298,12 @@ function import_admin_messages_to_janitor_alerts($janitorId) {
             }
 
             foreach ($rows as $r) {
+                // heuristics: if row has janitor_id or target_janitor_id and matches this janitor -> import
                 $targeted = false;
                 if (!empty($r['janitor_id']) && intval($r['janitor_id']) === $janitorId) $targeted = true;
                 if (!empty($r['target_janitor_id']) && intval($r['target_janitor_id']) === $janitorId) $targeted = true;
 
+                // broadcast attention messages: check fields for keywords
                 $title = trim($r['title'] ?? ($r['subject'] ?? ''));
                 $message = trim($r['message'] ?? ($r['body'] ?? ''));
                 $isAttention = false;
@@ -314,7 +322,8 @@ function import_admin_messages_to_janitor_alerts($janitorId) {
                         'bin_id' => $bin_id,
                         'title' => $alertTitle,
                         'message' => $alertMsg,
-                        'is_read' => 0
+                        'is_read' => 0,
+                        'is_archived' => 0
                     ]);
                 }
             }
@@ -332,18 +341,24 @@ ensure_janitor_alerts_table();
 if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action']) && $_GET['action'] === 'get_alerts') {
     header('Content-Type: application/json; charset=utf-8');
 
-    // Before returning alerts, detect bin fullness and import admin messages (into janitor_alerts)
-    detect_and_create_bin_full_alerts_for_janitor($janitorId);
-    import_admin_messages_to_janitor_alerts($janitorId);
+    // archived filter: default 0 (active). If ?archived=1 then return archived alerts
+    $archivedFilter = (isset($_GET['archived']) && $_GET['archived'] === '1') ? 1 : 0;
+
+    // Before returning alerts, detect bin fullness and import admin messages (only for active view)
+    if ($archivedFilter === 0) {
+        detect_and_create_bin_full_alerts_for_janitor($janitorId);
+        import_admin_messages_to_janitor_alerts($janitorId);
+    }
 
     $alerts = [];
     try {
         if (isset($pdo) && $pdo instanceof PDO) {
-            $stmt = $pdo->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message, is_read, created_at FROM janitor_alerts WHERE (is_archived IS NULL OR is_archived = 0) ORDER BY created_at DESC LIMIT 1000");
-            $stmt->execute();
+            $stmt = $pdo->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message, is_read, is_archived, created_at FROM janitor_alerts WHERE janitor_id = :jid AND COALESCE(is_archived,0) = :arch ORDER BY created_at DESC LIMIT 1000");
+            $stmt->execute([':jid' => $janitorId, ':arch' => $archivedFilter]);
             $alerts = $stmt->fetchAll(PDO::FETCH_ASSOC);
         } else {
-            $stmt = $conn->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message, is_read, created_at FROM janitor_alerts WHERE (is_archived IS NULL OR is_archived = 0) ORDER BY created_at DESC LIMIT 1000");
+            $stmt = $conn->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message, is_read, is_archived, created_at FROM janitor_alerts WHERE janitor_id = ? AND COALESCE(is_archived,0) = ? ORDER BY created_at DESC LIMIT 1000");
+            $stmt->bind_param("ii", $janitorId, $archivedFilter);
             $stmt->execute();
             $res = $stmt->get_result();
             while ($r = $res->fetch_assoc()) $alerts[] = $r;
@@ -355,32 +370,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action']) && $_GET['act
         exit;
     }
 
-    echo json_encode(['success' => true, 'alerts' => $alerts]);
-    exit;
-}
-
-// Fetch archived alerts (AJAX)
-if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action']) && $_GET['action'] === 'get_archived') {
-    header('Content-Type: application/json; charset=utf-8');
-    $alerts = [];
-    try {
-        if (isset($pdo) && $pdo instanceof PDO) {
-            $stmt = $pdo->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message, is_read, created_at FROM janitor_alerts WHERE is_archived = 1 ORDER BY created_at DESC LIMIT 1000");
-            $stmt->execute();
-            $alerts = $stmt->fetchAll(PDO::FETCH_ASSOC);
-        } else {
-            $stmt = $conn->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message, is_read, created_at FROM janitor_alerts WHERE is_archived = 1 ORDER BY created_at DESC LIMIT 1000");
-            $stmt->execute();
-            $res = $stmt->get_result();
-            while ($r = $res->fetch_assoc()) $alerts[] = $r;
-            $stmt->close();
-        }
-    } catch (Exception $e) {
-        http_response_code(500);
-        echo json_encode(['success' => false, 'alerts' => [], 'error' => $e->getMessage()]);
-        exit;
-    }
-    echo json_encode(['success' => true, 'alerts' => $alerts]);
+    echo json_encode(['success' => true, 'alerts' => $alerts, 'archived' => $archivedFilter]);
     exit;
 }
 
@@ -393,7 +383,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             $aid = intval($_POST['alert_id']);
             if ($aid <= 0) throw new Exception('Invalid alert id');
 
-            // fetch the alert row first to get context
+            // fetch the alert row first to get context (bin, title, message, notification_id)
             $alertRow = null;
             if (isset($pdo) && $pdo instanceof PDO) {
                 $p = $pdo->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message FROM janitor_alerts WHERE alert_id = ? AND janitor_id = ? LIMIT 1");
@@ -461,17 +451,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 error_log("[janitor_alerts] failed to create admin notification on acknowledge: " . $e->getMessage());
             }
 
-            echo json_encode(['success' => true, 'alert_id' => $aid]);
+            echo json_encode(['success' => true, 'alert_id' => $aid, 'can_delete' => true]);
             exit;
         }
 
-        // Mark all alerts read for this janitor
+        // Mark all alerts read for this janitor (only active/unarchived alerts)
         if ($action === 'mark_all_read') {
             if (isset($pdo) && $pdo instanceof PDO) {
-                $stmt = $pdo->prepare("UPDATE janitor_alerts SET is_read = 1 WHERE janitor_id = ?");
+                $stmt = $pdo->prepare("UPDATE janitor_alerts SET is_read = 1 WHERE janitor_id = ? AND COALESCE(is_archived,0) = 0");
                 $stmt->execute([$janitorId]);
             } else {
-                $stmt = $conn->prepare("UPDATE janitor_alerts SET is_read = 1 WHERE janitor_id = ?");
+                $stmt = $conn->prepare("UPDATE janitor_alerts SET is_read = 1 WHERE janitor_id = ? AND COALESCE(is_archived,0) = 0");
                 if (!$stmt) throw new Exception($conn->error);
                 $stmt->bind_param("i", $janitorId);
                 $stmt->execute();
@@ -481,13 +471,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             exit;
         }
 
-        // Clear all alerts for this janitor (delete)
+        // Archive all (archive all active/unarchived alerts for this janitor)
+        if ($action === 'archive_all') {
+            if (isset($pdo) && $pdo instanceof PDO) {
+                $stmt = $pdo->prepare("UPDATE janitor_alerts SET is_archived = 1 WHERE janitor_id = ? AND COALESCE(is_archived,0) = 0");
+                $stmt->execute([$janitorId]);
+            } else {
+                $stmt = $conn->prepare("UPDATE janitor_alerts SET is_archived = 1 WHERE janitor_id = ? AND COALESCE(is_archived,0) = 0");
+                if (!$stmt) throw new Exception($conn->error);
+                $stmt->bind_param("i", $janitorId);
+                $stmt->execute();
+                $stmt->close();
+            }
+            echo json_encode(['success' => true]);
+            exit;
+        }
+
+        // Clear all alerts for this janitor (delete only active/unarchived)
         if ($action === 'clear_all') {
             if (isset($pdo) && $pdo instanceof PDO) {
-                $stmt = $pdo->prepare("DELETE FROM janitor_alerts WHERE janitor_id = ?");
+                $stmt = $pdo->prepare("DELETE FROM janitor_alerts WHERE janitor_id = ? AND COALESCE(is_archived,0) = 0");
                 $stmt->execute([$janitorId]);
             } else {
-                $stmt = $conn->prepare("DELETE FROM janitor_alerts WHERE janitor_id = ?");
+                $stmt = $conn->prepare("DELETE FROM janitor_alerts WHERE janitor_id = ? AND COALESCE(is_archived,0) = 0");
                 if (!$stmt) throw new Exception($conn->error);
                 $stmt->bind_param("i", $janitorId);
                 $stmt->execute();
@@ -497,28 +503,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             exit;
         }
 
-        // Archive all read alerts (for this janitor)
-        if ($action === 'archive_all') {
-            // ensure column exists
-            $ok = ensure_janitor_alerts_archive_column_exists(true);
-            if (!$ok) {
-                throw new Exception('Archive column missing and could not be created. Please run: ALTER TABLE janitor_alerts ADD COLUMN is_archived TINYINT(1) NOT NULL DEFAULT 0 AFTER is_read');
-            }
-            if (isset($pdo) && $pdo instanceof PDO) {
-                $stmt = $pdo->prepare("UPDATE janitor_alerts SET is_archived = 1 WHERE janitor_id = ? AND is_read = 1");
-                $stmt->execute([$janitorId]);
-            } else {
-                $stmt = $conn->prepare("UPDATE janitor_alerts SET is_archived = 1 WHERE janitor_id = ? AND is_read = 1");
-                if (!$stmt) throw new Exception($conn->error);
-                $stmt->bind_param("i", $janitorId);
-                $stmt->execute();
-                $stmt->close();
-            }
-            echo json_encode(['success' => true, 'message' => 'All read alerts archived']);
-            exit;
-        }
-
-        // (We intentionally do not expose per-alert deletion UI anymore; delete endpoint remains for admin/maintenance use)
+        // Delete single alert
         if ($action === 'delete_alert' && isset($_POST['alert_id'])) {
             $aid = intval($_POST['alert_id']);
             if ($aid <= 0) throw new Exception('Invalid alert id');
@@ -527,6 +512,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 $stmt->execute([$aid, $janitorId]);
             } else {
                 $stmt = $conn->prepare("DELETE FROM janitor_alerts WHERE alert_id = ? AND janitor_id = ?");
+                if (!$stmt) throw new Exception($conn->error);
+                $stmt->bind_param("ii", $aid, $janitorId);
+                $stmt->execute();
+                $stmt->close();
+            }
+            echo json_encode(['success' => true, 'alert_id' => $aid]);
+            exit;
+        }
+
+        // Archive single alert
+        if ($action === 'archive_alert' && isset($_POST['alert_id'])) {
+            $aid = intval($_POST['alert_id']);
+            if ($aid <= 0) throw new Exception('Invalid alert id');
+            if (isset($pdo) && $pdo instanceof PDO) {
+                $stmt = $pdo->prepare("UPDATE janitor_alerts SET is_archived = 1 WHERE alert_id = ? AND janitor_id = ?");
+                $stmt->execute([$aid, $janitorId]);
+            } else {
+                $stmt = $conn->prepare("UPDATE janitor_alerts SET is_archived = 1 WHERE alert_id = ? AND janitor_id = ?");
+                if (!$stmt) throw new Exception($conn->error);
+                $stmt->bind_param("ii", $aid, $janitorId);
+                $stmt->execute();
+                $stmt->close();
+            }
+            echo json_encode(['success' => true, 'alert_id' => $aid]);
+            exit;
+        }
+
+        // Unarchive single alert
+        if ($action === 'unarchive_alert' && isset($_POST['alert_id'])) {
+            $aid = intval($_POST['alert_id']);
+            if ($aid <= 0) throw new Exception('Invalid alert id');
+            if (isset($pdo) && $pdo instanceof PDO) {
+                $stmt = $pdo->prepare("UPDATE janitor_alerts SET is_archived = 0 WHERE alert_id = ? AND janitor_id = ?");
+                $stmt->execute([$aid, $janitorId]);
+            } else {
+                $stmt = $conn->prepare("UPDATE janitor_alerts SET is_archived = 0 WHERE alert_id = ? AND janitor_id = ?");
                 if (!$stmt) throw new Exception($conn->error);
                 $stmt->bind_param("ii", $aid, $janitorId);
                 $stmt->execute();
@@ -548,32 +569,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 
 // If we reached here, render the janitor alerts UI (page)
 $recent_alerts = [];
-$archived_alerts = [];
 try {
     if (isset($pdo) && $pdo instanceof PDO) {
-        $stmt = $pdo->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message, is_read, created_at FROM janitor_alerts WHERE (is_archived IS NULL OR is_archived = 0) ORDER BY created_at DESC LIMIT 200");
-        $stmt->execute();
+        $stmt = $pdo->prepare("SELECT alert_id, notification_id, bin_id, title, message, is_read, COALESCE(is_archived,0) as is_archived, created_at FROM janitor_alerts WHERE janitor_id = :jid AND COALESCE(is_archived,0) = 0 ORDER BY created_at DESC LIMIT 200");
+        $stmt->execute([':jid' => $janitorId]);
         $recent_alerts = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-        $stmt2 = $pdo->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message, is_read, created_at FROM janitor_alerts WHERE is_archived = 1 ORDER BY created_at DESC LIMIT 200");
-        $stmt2->execute();
-        $archived_alerts = $stmt2->fetchAll(PDO::FETCH_ASSOC);
     } else {
-        $stmt = $conn->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message, is_read, created_at FROM janitor_alerts WHERE (is_archived IS NULL OR is_archived = 0) ORDER BY created_at DESC LIMIT 200");
+        $stmt = $conn->prepare("SELECT alert_id, notification_id, bin_id, title, message, is_read, COALESCE(is_archived,0) as is_archived, created_at FROM janitor_alerts WHERE janitor_id = ? AND COALESCE(is_archived,0) = 0 ORDER BY created_at DESC LIMIT 200");
+        $stmt->bind_param("i", $janitorId);
         $stmt->execute();
         $res = $stmt->get_result();
         while ($r = $res->fetch_assoc()) $recent_alerts[] = $r;
         $stmt->close();
-
-        $stmt2 = $conn->prepare("SELECT alert_id, notification_id, janitor_id, bin_id, title, message, is_read, created_at FROM janitor_alerts WHERE is_archived = 1 ORDER BY created_at DESC LIMIT 200");
-        $stmt2->execute();
-        $res2 = $stmt2->get_result();
-        while ($r = $res2->fetch_assoc()) $archived_alerts[] = $r;
-        $stmt2->close();
     }
 } catch (Exception $e) {
     $recent_alerts = [];
-    $archived_alerts = [];
 }
 
 ?>
@@ -586,13 +596,7 @@ try {
   <link rel="stylesheet" href="css/bootstrap.min.css">
   <link rel="stylesheet" href="css/janitor-dashboard.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
-  <style>.me-2 { margin-right: .5rem; }
-    .archived-card { margin-top: 1.5rem; opacity: 0.95; }
-    .archived-card .card-header h5 { color: #198754 !important; }
-    .archived-card .card-header { cursor: pointer; user-select: none; }
-    .archived-collapsed .card-body { display: none; }
-    .archived-toggle-hint { font-size: 0.9rem; color: #6c757d; margin-left: 8px; }
-  </style>
+  <style>.me-2 { margin-right: .5rem; }</style>
 </head>
 <body>
 <?php include_once __DIR__ . '/includes/header-admin.php'; ?>
@@ -626,14 +630,23 @@ try {
   <main class="content">
     <div class="container py-3">
       <div class="d-flex justify-content-between align-items-center mb-3">
-        <div>
-          <h1 class="h4">Alerts</h1>
-          <p class="text-muted mb-0">Notifications about bins assigned to you and messages from admins.</p>
+        <div class="d-flex align-items-center">
+          <div class="me-3">
+            <h1 class="h4 mb-0">Alerts</h1>
+            <p class="text-muted mb-0">Notifications about bins assigned to you and messages from admins.</p>
+          </div>
+
+          <!-- Buttons moved to left side (next to title) -->
+          <div class="btn-group" role="group" aria-label="alert actions">
+            <button class="btn btn-sm btn-outline-secondary" id="markAllReadBtn"><i class="fas fa-check-double me-1"></i>Mark All Read</button>
+            <button class="btn btn-sm btn-outline-warning ms-2" id="archiveAllBtn"><i class="fas fa-box-archive me-1"></i>Archive All</button>
+            <button class="btn btn-sm btn-outline-info ms-2" id="viewArchivedBtn"><i class="fas fa-archive me-1"></i>Archived</button>
+          </div>
         </div>
+
         <div>
-          <button class="btn btn-sm btn-outline-secondary" id="markAllReadBtn"><i class="fas fa-check-double me-1"></i>Mark All Read</button>
+          <!-- Keep Clear All on the right -->
           <button class="btn btn-sm btn-outline-danger ms-2" id="clearAlertsBtn"><i class="fas fa-trash-alt me-1"></i>Clear All</button>
-          <button class="btn btn-sm btn-outline-secondary ms-2" id="archiveAlertsBtn"><i class="fas fa-archive me-1"></i>Archive All</button>
         </div>
       </div>
 
@@ -653,6 +666,7 @@ try {
                   $message = htmlspecialchars($a['message'] ?? '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
                   $target = !empty($a['bin_id']) ? 'Bin #' . intval($a['bin_id']) : '-';
                   $isRead = intval($a['is_read'] ?? 0) === 1;
+                  $isArchived = intval($a['is_archived'] ?? 0) === 1;
                   $aid = intval($a['alert_id'] ?? 0);
                 ?>
                 <tr class="<?php echo $isRead ? 'table-light' : ''; ?>" data-id="<?php echo $aid; ?>">
@@ -663,8 +677,12 @@ try {
                   <td class="text-end">
                     <?php if ($isRead): ?>
                       <span class="text-muted small">Acknowledged</span>
+                      <button class="btn btn-sm btn-outline-secondary ms-2 archive-btn" data-id="<?php echo $aid; ?>">Archive</button>
+                      <button class="btn btn-sm btn-outline-danger ms-2 del-btn" data-id="<?php echo $aid; ?>">Delete</button>
                     <?php else: ?>
                       <button class="btn btn-sm btn-success ack-btn me-2" data-id="<?php echo $aid; ?>">Acknowledge</button>
+                      <button class="btn btn-sm btn-outline-secondary archive-btn me-2" data-id="<?php echo $aid; ?>">Archive</button>
+                      <button class="btn btn-sm btn-outline-danger del-btn" data-id="<?php echo $aid; ?>">Delete</button>
                     <?php endif; ?>
                   </td>
                 </tr>
@@ -674,47 +692,6 @@ try {
           </div>
         </div>
       </div>
-
-      <!-- Archived (collapsed by default) -->
-      <div class="card archived-card archived-collapsed" id="archivedCard">
-        <div class="card-header" id="archivedCardHeader" role="button" aria-expanded="false" tabindex="0">
-          <h5 class="mb-0 text-success">
-            <i class="fa-solid fa-box-archive me-2"></i>Archived Alerts
-            <span class="archived-toggle-hint" id="archHint"> (click to expand)</span>
-          </h5>
-        </div>
-
-        <div class="card-body p-0" id="archivedCardBody" aria-hidden="true">
-          <div class="table-responsive">
-            <table class="table mb-0">
-              <thead>
-                <tr><th>Time</th><th>Title</th><th class="d-none d-md-table-cell">Message</th><th class="d-none d-lg-table-cell">Target</th><th class="text-end">Status</th></tr>
-              </thead>
-              <tbody id="archivedAlertsBody">
-                <?php if (empty($archived_alerts)): ?>
-                  <tr><td colspan="5" class="text-center py-4 text-muted">No archived alerts</td></tr>
-                <?php else: foreach ($archived_alerts as $n):
-                  $time = $n['created_at'] ?? null;
-                  $timeDisplay = $time ? htmlspecialchars(date('Y-m-d H:i', strtotime($time))) : '-';
-                  $title = htmlspecialchars($n['title'] ?? '');
-                  $message = htmlspecialchars($n['message'] ?? '');
-                  $target = !empty($n['bin_id']) ? ('Bin #' . intval($n['bin_id'])) : '-';
-                  $isRead = (int)($n['is_read'] ?? 0) === 1;
-                ?>
-                <tr class="table-light" data-id="<?php echo (int)$n['alert_id']; ?>">
-                  <td><?php echo $timeDisplay; ?></td>
-                  <td><?php echo $title; ?></td>
-                  <td class="d-none d-md-table-cell"><small class="text-muted"><?php echo $message; ?></small></td>
-                  <td class="d-none d-lg-table-cell"><?php echo $target; ?></td>
-                  <td class="text-end"><span class="text-muted small"><?php echo $isRead ? 'Read' : 'Unread'; ?></span></td>
-                </tr>
-                <?php endforeach; endif; ?>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-
     </div>
   </main>
 </div>
@@ -723,114 +700,16 @@ try {
 <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
 <script>
 (function(){
+  let viewingArchived = false;
+  let autoRefreshInterval = null;
+
   function showToast(msg, type='info') {
-    // site toast UI exists in layout; fallback to alert for simplicity
-    try {
-      const id = 'toast-' + Math.random().toString(36).slice(2, 9);
-      const container = document.getElementById('notifToastContainer');
-      if (container) {
-        const div = document.createElement('div');
-        div.id = id; div.className = 'toast bg-secondary text-white'; div.innerHTML = '<div class="d-flex"><div class="toast-body">' + msg + '</div><button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button></div>';
-        container.appendChild(div);
-        new bootstrap.Toast(document.getElementById(id)).show();
-        return;
-      }
-    } catch(e){}
-    alert(msg);
+    alert(msg); // simple fallback; you may use the site's toast UI
   }
 
-  // Acknowledge single alert
-  $(document).on('click', '.ack-btn', function(e){
-    e.preventDefault();
-    const $btn = $(this);
-    const alertId = parseInt($btn.data('id') || 0, 10);
-    if (!alertId) return;
-    $btn.prop('disabled', true).text('Acknowledging...');
-    $.post(window.location.pathname, { action: 'mark_read', alert_id: alertId }, function(resp){
-      if (resp && resp.success) {
-        const $row = $btn.closest('tr');
-        $row.addClass('table-light');
-        $btn.remove();
-        $row.find('td.text-end').html('<span class="text-muted small">Acknowledged</span>');
-        showToast('Acknowledged', 'success');
-      } else {
-        showToast((resp && resp.message) ? resp.message : 'Failed', 'danger');
-        $btn.prop('disabled', false).text('Acknowledge');
-      }
-    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Acknowledge'); });
-  });
-
-  // Mark all as read
-  $('#markAllReadBtn').on('click', function(e){
-    e.preventDefault();
-    if (!confirm('Mark all alerts as read?')) return;
-    const $btn = $(this);
-    $btn.prop('disabled', true).text('Marking...');
-    $.post(window.location.pathname, { action: 'mark_all_read' }, function(resp){
-      if (resp && resp.success) {
-        $('#alertsBody tr').each(function(){ $(this).addClass('table-light'); $(this).find('.ack-btn').remove(); $(this).find('td.text-end').html('<span class="text-muted small">Acknowledged</span>'); });
-      }
-      $btn.prop('disabled', false).text('Mark All Read');
-    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Mark All Read'); });
-  });
-
-  // Clear all
-  $('#clearAlertsBtn').on('click', function(e){
-    e.preventDefault();
-    if (!confirm('Clear all alerts?')) return;
-    const $btn = $(this);
-    $btn.prop('disabled', true).text('Clearing...');
-    $.post(window.location.pathname, { action: 'clear_all' }, function(resp){
-      if (resp && resp.success) {
-        $('#alertsBody').html('<tr><td colspan="5" class="text-center py-4 text-muted">No alerts found</td></tr>');
-        $('#archivedAlertsBody').html('<tr><td colspan="5" class="text-center py-4 text-muted">No archived alerts</td></tr>');
-      }
-      $btn.prop('disabled', false).text('Clear All');
-    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Clear All'); });
-  });
-
-  // Archive all read alerts
-  $('#archiveAlertsBtn').on('click', function(e){
-    e.preventDefault();
-    if (!confirm('Archive all alerts that have been acknowledged/read?')) return;
-    const $btn = $(this);
-    $btn.prop('disabled', true).text('Archiving...');
-    $.post(window.location.pathname, { action: 'archive_all' }, function(resp){
-      if (resp && resp.success) {
-        // move read rows to archived table
-        $('#alertsBody tr.table-light').each(function(){
-          const $tr = $(this);
-          const cells = $tr.find('td').toArray().slice(0,4).map(td => $(td).html());
-          const archHtml = '<tr class="table-light" data-id="'+($tr.data('id')||'')+'">'
-            + '<td>' + (cells[0]||'-') + '</td>'
-            + '<td>' + (cells[1]||'-') + '</td>'
-            + '<td class="d-none d-md-table-cell"><small class="text-muted">' + (cells[2]||'') + '</small></td>'
-            + '<td class="d-none d-lg-table-cell">' + (cells[3]||'-') + '</td>'
-            + '<td class="text-end"><span class="text-muted small">Read</span></td>'
-            + '</tr>';
-          if ($('#archivedAlertsBody tr').length === 1 && $('#archivedAlertsBody tr td').first().hasClass('text-muted')) {
-            $('#archivedAlertsBody').html(archHtml);
-          } else {
-            $('#archivedAlertsBody').prepend(archHtml);
-          }
-          $tr.remove();
-        });
-        if ($('#alertsBody tr').length === 0) {
-          $('#alertsBody').html('<tr><td colspan="5" class="text-center py-4 text-muted">No alerts found</td></tr>');
-        }
-        showToast(resp.message || 'Archived read alerts', 'success');
-      } else {
-        showToast((resp && resp.message) ? resp.message : 'Failed to archive', 'danger');
-      }
-      $btn.prop('disabled', false).text('Archive All');
-    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Archive All'); });
-  });
-
-  // Polling: refresh active and archived lists
-  let archivedVisible = false;
-
-  function refreshActive() {
-    $.get(window.location.pathname + '?action=get_alerts', function(resp){
+  function fetchAndRenderAlerts() {
+    const archivedParam = viewingArchived ? '&archived=1' : '';
+    $.get(window.location.pathname + '?action=get_alerts' + archivedParam, function(resp){
       if (!resp || !resp.success) return;
       const alerts = resp.alerts || [];
       const tbody = $('#alertsBody');
@@ -852,72 +731,197 @@ try {
         row.append($('<td class="d-none d-md-table-cell">').html('<small class="text-muted">' + message + '</small>'));
         row.append($('<td class="d-none d-lg-table-cell">').text(target));
         const actionTd = $('<td class="text-end">');
-        if (isRead) {
-          actionTd.append($('<span class="text-muted small">').text('Acknowledged'));
+        if (viewingArchived) {
+          actionTd.append($('<button class="btn btn-sm btn-outline-primary me-2 unarchive-btn">').attr('data-id', aid).text('Unarchive'));
+          actionTd.append($('<button class="btn btn-sm btn-outline-danger del-btn">').attr('data-id', aid).text('Delete'));
         } else {
-          actionTd.append($('<button class="btn btn-sm btn-success ack-btn me-2">').attr('data-id', aid).text('Acknowledge'));
+          if (isRead) {
+            actionTd.append($('<span class="text-muted small">').text('Acknowledged'));
+            actionTd.append($('<button class="btn btn-sm btn-outline-secondary ms-2 archive-btn">').attr('data-id', aid).text('Archive'));
+            actionTd.append($('<button class="btn btn-sm btn-outline-danger ms-2 del-btn">').attr('data-id', aid).text('Delete'));
+          } else {
+            actionTd.append($('<button class="btn btn-sm btn-success ack-btn me-2">').attr('data-id', aid).text('Acknowledge'));
+            actionTd.append($('<button class="btn btn-sm btn-outline-secondary archive-btn me-2">').attr('data-id', aid).text('Archive'));
+            actionTd.append($('<button class="btn btn-sm btn-outline-danger del-btn">').attr('data-id', aid).text('Delete'));
+          }
         }
         row.append(actionTd);
         tbody.append(row);
       });
+      try { if (typeof fetchAndUpdateNotificationCount === 'function') fetchAndUpdateNotificationCount(); else document.dispatchEvent(new CustomEvent('notifications:updated')); } catch(e){}
     }, 'json');
   }
 
-  function refreshArchived() {
-    if (!archivedVisible) return;
-    $.get(window.location.pathname + '?action=get_archived', function(resp){
-      if (!resp || !resp.success) return;
-      const alerts = resp.alerts || [];
-      const tbody = $('#archivedAlertsBody');
-      tbody.empty();
-      if (!alerts.length) {
-        tbody.html('<tr><td colspan="5" class="text-center py-4 text-muted">No archived alerts</td></tr>');
-        return;
+  // initialize auto-refresh
+  function startAutoRefresh() {
+    if (autoRefreshInterval) clearInterval(autoRefreshInterval);
+    autoRefreshInterval = setInterval(fetchAndRenderAlerts, 5000);
+  }
+  startAutoRefresh();
+
+  // Acknowledge single alert
+  $(document).on('click', '.ack-btn', function(e){
+    e.preventDefault();
+    const $btn = $(this);
+    const alertId = parseInt($btn.data('id') || 0, 10);
+    if (!alertId) return;
+    $btn.prop('disabled', true).text('Acknowledging...');
+    $.post(window.location.pathname, { action: 'mark_read', alert_id: alertId }, function(resp){
+      if (resp && resp.success) {
+        const $row = $btn.closest('tr');
+        $row.addClass('table-light');
+        $btn.remove();
+        let $actionCell = $row.find('td.text-end');
+        if ($actionCell.find('.archive-btn').length === 0) {
+          $actionCell.prepend($('<button class="btn btn-sm btn-outline-secondary archive-btn me-2">').attr('data-id', alertId).text('Archive'));
+        }
+        if ($actionCell.find('.del-btn').length === 0) {
+          $actionCell.append($('<button class="btn btn-sm btn-outline-danger ms-2 del-btn">').attr('data-id', alertId).text('Delete'));
+        } else {
+          $actionCell.find('.del-btn').attr('data-id', alertId);
+        }
+        showToast('Acknowledged', 'success');
+        try { if (typeof fetchAndUpdateNotificationCount === 'function') fetchAndUpdateNotificationCount(); else document.dispatchEvent(new CustomEvent('notifications:updated')); } catch(e){}
+      } else {
+        showToast((resp && resp.message) ? resp.message : 'Failed', 'danger');
+        $btn.prop('disabled', false).text('Acknowledge');
       }
-      alerts.forEach(a => {
-        const isRead = parseInt(a.is_read || 0, 10) === 1;
-        const time = a.created_at ? a.created_at : 'N/A';
-        const title = a.title || 'Notification';
-        const message = a.message || '';
-        const target = a.bin_id ? 'Bin #' + a.bin_id : '-';
-        const aid = a.alert_id || '';
-        const row = $('<tr class="table-light">').attr('data-id', aid);
-        row.append($('<td>').text(time));
-        row.append($('<td>').text(title));
-        row.append($('<td class="d-none d-md-table-cell">').html('<small class="text-muted">' + message + '</small>'));
-        row.append($('<td class="d-none d-lg-table-cell">').text(target));
-        row.append($('<td class="text-end">').html('<span class="text-muted small">' + (isRead ? 'Read' : 'Unread') + '</span>'));
-        tbody.append(row);
-      });
-    }, 'json');
-  }
-
-  // initial load + polling
-  refreshActive();
-  setInterval(function(){ refreshActive(); if (archivedVisible) refreshArchived(); }, 5000);
-
-  // Toggle archived card visibility (collapsed by default)
-  const $archHeader = $('#archivedCardHeader');
-  $archHeader.on('click keypress', function(e) {
-    if (e.type === 'keypress' && e.key !== 'Enter' && e.key !== ' ') return;
-    const $archCard = $('#archivedCard');
-    const $body = $('#archivedCardBody');
-    const expanded = $archCard.hasClass('archived-collapsed') === false;
-    if (expanded) {
-      $archCard.addClass('archived-collapsed');
-      $body.attr('aria-hidden', 'true');
-      $('#archHint').text(' (click to expand)');
-      archivedVisible = false;
-    } else {
-      $archCard.removeClass('archived-collapsed');
-      $body.attr('aria-hidden', 'false');
-      $('#archHint').text(' (click to collapse)');
-      archivedVisible = true;
-      refreshArchived();
-    }
+    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Acknowledge'); });
   });
+
+  // Archive single alert
+  $(document).on('click', '.archive-btn', function(e){
+    e.preventDefault();
+    const $btn = $(this);
+    const alertId = parseInt($btn.data('id') || 0, 10);
+    if (!alertId) return;
+    $btn.prop('disabled', true).text('Archiving...');
+    $.post(window.location.pathname, { action: 'archive_alert', alert_id: alertId }, function(resp){
+      if (resp && resp.success) {
+        $btn.closest('tr').fadeOut(150, function(){ $(this).remove(); });
+        showToast('Archived', 'info');
+      } else {
+        showToast((resp && resp.message) ? resp.message : 'Failed', 'danger');
+        $btn.prop('disabled', false).text('Archive');
+      }
+      try { if (typeof fetchAndUpdateNotificationCount === 'function') fetchAndUpdateNotificationCount(); else document.dispatchEvent(new CustomEvent('notifications:updated')); } catch(e){}
+    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Archive'); });
+  });
+
+  // Unarchive single alert (in archived view)
+  $(document).on('click', '.unarchive-btn', function(e){
+    e.preventDefault();
+    const $btn = $(this);
+    const alertId = parseInt($btn.data('id') || 0, 10);
+    if (!alertId) return;
+    $btn.prop('disabled', true).text('Restoring...');
+    $.post(window.location.pathname, { action: 'unarchive_alert', alert_id: alertId }, function(resp){
+      if (resp && resp.success) {
+        $btn.closest('tr').fadeOut(150, function(){ $(this).remove(); });
+        showToast('Restored to active alerts', 'success');
+      } else {
+        showToast((resp && resp.message) ? resp.message : 'Failed', 'danger');
+        $btn.prop('disabled', false).text('Unarchive');
+      }
+      try { if (typeof fetchAndUpdateNotificationCount === 'function') fetchAndUpdateNotificationCount(); else document.dispatchEvent(new CustomEvent('notifications:updated')); } catch(e){}
+    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Unarchive'); });
+  });
+
+  // Delete single alert
+  $(document).on('click', '.del-btn', function(e){
+    e.preventDefault();
+    const $btn = $(this);
+    const alertId = parseInt($btn.data('id') || 0, 10);
+    if (!alertId) return;
+    if (!confirm('Delete this alert?')) return;
+    $btn.prop('disabled', true).text('Deleting...');
+    $.post(window.location.pathname, { action: 'delete_alert', alert_id: alertId }, function(resp){
+      if (resp && resp.success) {
+        $btn.closest('tr').fadeOut(150, function(){ $(this).remove(); });
+        try { if (typeof fetchAndUpdateNotificationCount === 'function') fetchAndUpdateNotificationCount(); else document.dispatchEvent(new CustomEvent('notifications:updated')); } catch(e){}
+      } else {
+        showToast((resp && resp.message) ? resp.message : 'Failed', 'danger');
+        $btn.prop('disabled', false).text('Delete');
+      }
+    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Delete'); });
+  });
+
+  // Mark all read
+  $('#markAllReadBtn').on('click', function(e){
+    e.preventDefault();
+    if (!confirm('Mark all alerts as read?')) return;
+    const $btn = $(this);
+    $btn.prop('disabled', true).text('Marking...');
+    $.post(window.location.pathname, { action: 'mark_all_read' }, function(resp){
+      if (resp && resp.success) {
+        $('#alertsBody tr').each(function(){ $(this).addClass('table-light'); $(this).find('.ack-btn').remove(); });
+        try { if (typeof fetchAndUpdateNotificationCount === 'function') fetchAndUpdateNotificationCount(); else document.dispatchEvent(new CustomEvent('notifications:updated')); } catch(e){}
+      }
+      $btn.prop('disabled', false).text('Mark All Read');
+    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Mark All Read'); });
+  });
+
+  // Archive all
+  $('#archiveAllBtn').on('click', function(e){
+    e.preventDefault();
+    if (!confirm('Archive all current (active) alerts?')) return;
+    const $btn = $(this);
+    $btn.prop('disabled', true).text('Archiving...');
+    $.post(window.location.pathname, { action: 'archive_all' }, function(resp){
+      if (resp && resp.success) {
+        // remove all rows from active view
+        $('#alertsBody').html('<tr><td colspan="5" class="text-center py-4 text-muted">No alerts found</td></tr>');
+        showToast('All alerts archived', 'info');
+        try { if (typeof fetchAndUpdateNotificationCount === 'function') fetchAndUpdateNotificationCount(); else document.dispatchEvent(new CustomEvent('notifications:updated')); } catch(e){}
+      } else {
+        showToast((resp && resp.message) ? resp.message : 'Failed', 'danger');
+      }
+      $btn.prop('disabled', false).text('Archive All');
+    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Archive All'); });
+  });
+
+  // Clear all
+  $('#clearAlertsBtn').on('click', function(e){
+    e.preventDefault();
+    if (!confirm('Clear all alerts?')) return;
+    const $btn = $(this);
+    $btn.prop('disabled', true).text('Clearing...');
+    $.post(window.location.pathname, { action: 'clear_all' }, function(resp){
+      if (resp && resp.success) {
+        $('#alertsBody').html('<tr><td colspan="5" class="text-center py-4 text-muted">No alerts found</td></tr>');
+        try { if (typeof fetchAndUpdateNotificationCount === 'function') fetchAndUpdateNotificationCount(); else document.dispatchEvent(new CustomEvent('notifications:updated')); } catch(e){}
+      }
+      $btn.prop('disabled', false).text('Clear All');
+    }, 'json').fail(function(){ showToast('Server error', 'danger'); $btn.prop('disabled', false).text('Clear All'); });
+  });
+
+  // View archived toggle
+  $('#viewArchivedBtn').on('click', function(e){
+    e.preventDefault();
+    viewingArchived = !viewingArchived;
+    const $btn = $(this);
+    if (viewingArchived) {
+      $btn.removeClass('btn-outline-info').addClass('btn-outline-secondary');
+      $btn.html('<i class="fas fa-archive me-1"></i>Archived (Viewing) <span class="badge bg-secondary ms-2">Back</span>');
+      // hide markAllRead and archiveAll (they apply to active only)
+      $('#markAllReadBtn').hide();
+      $('#archiveAllBtn').hide();
+      $('#clearAlertsBtn').hide();
+    } else {
+      $btn.removeClass('btn-outline-secondary').addClass('btn-outline-info');
+      $btn.html('<i class="fas fa-archive me-1"></i>Archived');
+      $('#markAllReadBtn').show();
+      $('#archiveAllBtn').show();
+      $('#clearAlertsBtn').show();
+    }
+    fetchAndRenderAlerts();
+  });
+
+  // Auto-refresh respects viewingArchived
+  setInterval(fetchAndRenderAlerts, 5000);
 
 })();
 </script>
+
 </body>
 </html>
